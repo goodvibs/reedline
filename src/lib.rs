@@ -237,6 +237,7 @@
 //! - `sqlite`: adds `SqliteBackedHistory`, which stores richer information about each entry. Statically links SQLite.
 //! - `sqlite-dynlib`: the same, linked dynamically. Requires `sqlite >= 3.45.3`.
 //! - `libc`: makes crossterm use `libc` instead of `rustix` for its terminal calls.
+//! - `multicursor`: switches `LineBuffer` cursor storage from single-cursor to multi-cursor (`MultiCursor`).
 //!
 //! ## Community and roadmap
 //!

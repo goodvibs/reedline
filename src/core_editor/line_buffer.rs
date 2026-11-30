@@ -27,17 +27,15 @@ use {
 /// the `line` and `word` modules and the rest policies). Do not drop those
 /// guards on the assumption that the buffer is CR-free.
 #[derive(Debug, PartialEq, Eq, Clone, Default)]
-pub struct LineBuffer<C: CursorSet = ActiveCursors> {
+pub struct LineBuffer {
     lines: String,
-    /// The cursor as a (possibly empty) range. An empty cursor (anchor == head)
+    /// The cursor(s) as (possibly empty) ranges. An empty cursor (anchor == head)
     /// is a plain insertion point; a wider one carries the active selection.
     /// Single source of truth — the old `insertion_point` + `selection_anchor`
     /// pair collapsed into this.
-    cursors: C,
+    cursors: ActiveCursors,
 }
 
-// Constructors and conversions live on the concrete default `LineBuffer` type,
-// so `LineBuffer::new()` and `LineBuffer::from(..)` infer `C` at call sites.
 impl From<&str> for LineBuffer {
     fn from(input: &str) -> Self {
         let mut line_buffer = LineBuffer::new();
@@ -51,9 +49,7 @@ impl LineBuffer {
     pub fn new() -> LineBuffer {
         Self::default()
     }
-}
 
-impl<C: CursorSet> LineBuffer<C> {
     /// Check to see if the line buffer is empty
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
@@ -127,13 +123,13 @@ impl<C: CursorSet> LineBuffer<C> {
 
     /// Returns a reference to the underlying cursor set.
     #[allow(dead_code)]
-    pub(crate) fn cursors(&self) -> &C {
+    pub(crate) fn cursors(&self) -> &ActiveCursors {
         &self.cursors
     }
 
     /// Returns a mutable reference to the underlying cursor set.
     #[allow(dead_code)]
-    pub(crate) fn cursors_mut(&mut self) -> &mut C {
+    pub(crate) fn cursors_mut(&mut self) -> &mut ActiveCursors {
         &mut self.cursors
     }
 
@@ -2583,29 +2579,21 @@ mod test {
             positions.iter().copied().map(Cursor::point).collect()
         }
 
-        fn multi_buffer(
-            content: &str,
-            cursors: Vec<Cursor>,
-            primary: usize,
-        ) -> LineBuffer<MultiCursor> {
+        fn multi_buffer(content: &str, cursors: Vec<Cursor>, primary: usize) -> LineBuffer {
             let mut lb = LineBuffer::from(content);
             *lb.cursors_mut() = MultiCursor::new(cursors, primary).unwrap();
             lb.assert_valid();
             lb
         }
 
-        fn assert_cursors(
-            lb: &LineBuffer<MultiCursor>,
-            expected_cursors: &[Cursor],
-            expected_primary: usize,
-        ) {
+        fn assert_cursors(lb: &LineBuffer, expected_cursors: &[Cursor], expected_primary: usize) {
             assert_eq!(lb.cursors().cursors(), expected_cursors);
             assert_eq!(lb.cursors().primary_index(), expected_primary);
             lb.assert_valid();
         }
 
         fn assert_state(
-            lb: &LineBuffer<MultiCursor>,
+            lb: &LineBuffer,
             expected_buffer: &str,
             expected_cursors: &[Cursor],
             expected_primary: usize,

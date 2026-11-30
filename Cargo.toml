@@ -66,7 +66,8 @@ sqlite-dynlib = ["rusqlite", "serde_json", "_sqlite"]
 _sqlite = []
 system_clipboard = ["arboard"]
 libc = ["crossterm/libc"]
-# Multiple cursors. Adds `MultiCursor`; the default single-cursor path is unchanged.
+# Multiple cursors. Off by default (`SingleCursor`); enabling this swaps
+# `LineBuffer`'s cursor storage to `MultiCursor`.
 multicursor = []
 
 [[example]]
