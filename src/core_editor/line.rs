@@ -122,10 +122,11 @@ pub(crate) fn line_down_target(buf: &str, caret: usize) -> Option<usize> {
     let next = line_range(buf, cur.end);
     let line = &buf[next.clone()];
     // A short last line (no trailing `\n`) falls back to its content end.
-    Some(line.grapheme_indices(true).nth(col).map_or_else(
-        || end_of_line(buf, next.start),
-        |(i, _)| i + next.start,
-    ))
+    Some(
+        line.grapheme_indices(true)
+            .nth(col)
+            .map_or_else(|| end_of_line(buf, next.start), |(i, _)| i + next.start),
+    )
 }
 
 #[cfg(test)]

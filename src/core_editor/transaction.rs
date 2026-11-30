@@ -41,7 +41,6 @@ pub struct Edit<'a> {
     pub cursor: PostEditCursor,
 }
 
-#[allow(dead_code)]
 impl<'a> Edit<'a> {
     pub fn insert(pos: usize, text: impl Into<Cow<'a, str>>) -> Self {
         Self {
@@ -398,7 +397,8 @@ mod tests {
     #[test]
     fn apply_single_edit_and_atomicity() {
         let mut buf = String::from("abcde");
-        let cursor = apply_single_edit(&mut buf, &edit(1..3, "XYZ", PostEditCursor::Select)).unwrap();
+        let cursor =
+            apply_single_edit(&mut buf, &edit(1..3, "XYZ", PostEditCursor::Select)).unwrap();
         assert_eq!(buf, "aXYZde");
         assert_eq!(cursor, Cursor::new(1, 4));
 

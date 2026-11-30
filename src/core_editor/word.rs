@@ -203,7 +203,13 @@ pub(crate) fn is_whitespace_str(s: &str) -> bool {
 
 /// Byte range of the Unicode word at or immediately following `pos`.
 pub(crate) fn current_word_range(buf: &str, pos: usize) -> Range<usize> {
-    let right_index = locate_word(buf, pos, WordKind::Unicode, WordEdge::End, Direction::Forward);
+    let right_index = locate_word(
+        buf,
+        pos,
+        WordKind::Unicode,
+        WordEdge::End,
+        Direction::Forward,
+    );
     let left_index = buf[..right_index]
         .split_word_bound_indices()
         .rfind(|(_, word)| !is_whitespace_str(word))
