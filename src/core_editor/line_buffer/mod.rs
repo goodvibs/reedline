@@ -142,8 +142,19 @@ impl LineBuffer {
         self.cursors.map_all(|c| f(buf, c));
     }
 
+    /// Replaces the entire buffer string and remaps every cursor in place,
+    /// preserving primary tracking and normalizing/merging colliding cursors.
+    pub(crate) fn replace_buffer_and_map_cursors(
+        &mut self,
+        new_buf: String,
+        f: impl FnMut(Cursor) -> Cursor,
+    ) {
+        self.lines = new_buf;
+        self.cursors.map_all(f);
+    }
+
     /// Applies one atomic buffer edit per cursor in the cursor set.
-    fn edit_cursors<'a>(
+    pub(crate) fn edit_cursors<'a>(
         &mut self,
         policy: OverlapPolicy,
         make_edit: impl FnMut(&str, Cursor) -> Edit<'a>,
@@ -153,8 +164,23 @@ impl LineBuffer {
             .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
+    /// Applies one atomic buffer edit per cursor, passing each cursor's 0-based
+    /// index in sorted cursor order.
+    pub(crate) fn edit_cursors_indexed<'a>(
+        &mut self,
+        policy: OverlapPolicy,
+        mut make_edit: impl FnMut(usize, &str, Cursor) -> Edit<'a>,
+    ) {
+        let mut idx = 0;
+        self.edit_cursors(policy, |buf, cursor| {
+            let edit = make_edit(idx, buf, cursor);
+            idx += 1;
+            edit
+        });
+    }
+
     /// Deletes one range per cursor, coalescing overlapping deletions.
-    fn delete_cursors(&mut self, mut range: impl FnMut(&str, Cursor) -> Range<usize>) {
+    pub(crate) fn delete_cursors(&mut self, mut range: impl FnMut(&str, Cursor) -> Range<usize>) {
         self.edit_cursors(OverlapPolicy::Coalesce, |buf, cursor| {
             Edit::delete(range(buf, cursor))
         });
@@ -209,19 +235,6 @@ impl LineBuffer {
         self.cursors.map_all(|c| Cursor::point(c.head()));
     }
 
-    /// Collapse any selection to a zero-width point at the **caret** — the
-    /// visible edit position (left edge of the covered grapheme), not the head.
-    ///
-    /// Editing primitives (`delete_right_grapheme`, `insert_char`, …) anchor on
-    /// the caret via [`insertion_point`](Self::insertion_point) but derive their
-    /// other end from `head`; those agree only for a point cursor. Collapsing
-    /// here before an in-place edit makes `head == caret` so the edit acts on the
-    /// grapheme under the caret instead of overshooting into the selection. A
-    /// no-op when the cursor is already a point.
-    pub(crate) fn collapse_to_caret(&mut self) {
-        self.map_cursors(|buf, c| Cursor::point(c.caret(buf)));
-    }
-
     /// The selected byte range, ascending, or `None` for a point cursor.
     pub(crate) fn get_selection(&self) -> Option<(usize, usize)> {
         // `None` exactly when the cursor is empty (head == anchor): with the
@@ -235,10 +248,6 @@ impl LineBuffer {
     }
 
     /// Deletes the selected text, if any, and leaves a point cursor where it was.
-    ///
-    /// Collapses with [`collapse_to_caret`](Self::collapse_to_caret), not
-    /// [`clear_selection`](Self::clear_selection): that one collapses to the
-    /// head, which under `Block` sits one grapheme past the visible position.
     pub(crate) fn delete_selection(&mut self) {
         self.edit_cursors(OverlapPolicy::Reject, |buf, c| {
             if c.is_empty() {
@@ -386,53 +395,12 @@ impl LineBuffer {
         prev_grapheme_boundary(&self.lines, pos)
     }
 
-    /// Resolve a word boundary from the cursor through the shared
-    /// [`word::locate_word`] resolver — the single definition the old per-flavor
-    /// `*_index` scans collapsed into. Returns the bar boundary; these buffer
-    /// edits work in gap (bar) terms, so caret geometry doesn't apply.
-    fn word_boundary(&self, kind: WordKind, edge: WordEdge, direction: Direction) -> usize {
-        word::locate_word(&self.lines, self.cursor().head(), kind, edge, direction)
-    }
-
-    /// Returns true if cursor is at the end of the buffer with preceding whitespace.
-    fn at_end_of_line_with_preceding_whitespace(&self) -> bool {
-        !self.is_empty() // No point checking if empty
-        && self.cursor().head() == self.lines.len()
-        && self.lines.chars().last().is_some_and(|c| c.is_whitespace())
-    }
-
-    /// Cursor position at the end of the current whitespace block.
-    fn current_whitespace_end_index(&self) -> usize {
-        self.lines[self.cursor().head()..]
-            .char_indices()
-            .find(|(_, ch)| !ch.is_whitespace())
-            .map(|(i, _)| self.cursor().head() + i)
-            .unwrap_or(self.lines.len())
-    }
-
-    /// Cursor position at the start of the current whitespace block.
-    fn current_whitespace_start_index(&self) -> usize {
-        self.lines[..self.cursor().head()]
-            .char_indices()
-            .rev()
-            .find(|(_, ch)| !ch.is_whitespace())
-            .map(|(i, _)| i + 1)
-            .unwrap_or(0)
-    }
-
     /// Returns the range of consecutive whitespace characters that includes
     /// the cursor position. If cursor is at the end of trailing whitespace, includes
     /// that trailing block. Return None if no surrounding whitespace.
+    #[allow(dead_code)]
     pub(crate) fn current_whitespace_range(&self) -> Option<Range<usize>> {
-        let range_start = self.current_whitespace_start_index();
-        if self.on_whitespace() {
-            let range_end = self.current_whitespace_end_index();
-            Some(range_start..range_end)
-        } else if self.at_end_of_line_with_preceding_whitespace() {
-            Some(range_start..self.cursor().head())
-        } else {
-            None
-        }
+        current_whitespace_range_at(&self.lines, self.cursor().head())
     }
 
     /// Move cursor position *behind* the next unicode grapheme to the right
@@ -774,20 +742,6 @@ impl LineBuffer {
         });
     }
 
-    /// Byte offset one line up at the caret's column, or `None` on the first
-    /// line. Pure: vertical motion preserves the *caret*'s visual column, so the
-    /// column is measured from the caret and the previous line is found by
-    /// arithmetic — no cursor mutation, and no head-vs-caret straddle to panic on.
-    pub(crate) fn line_up_target(&self) -> Option<usize> {
-        line::line_up_target(&self.lines, self.insertion_point())
-    }
-
-    /// Byte offset one line down at the caret's column, or `None` on the last
-    /// line. See [`line_up_target`](Self::line_up_target).
-    pub(crate) fn line_down_target(&self) -> Option<usize> {
-        line::line_down_target(&self.lines, self.insertion_point())
-    }
-
     /// Moves one line up, preserving the caret's column.
     pub fn move_line_up(&mut self) {
         self.map_cursors(|buf, c| match line::line_up_target(buf, c.caret(buf)) {
@@ -924,30 +878,13 @@ impl LineBuffer {
     ///
     /// For symmetric characters (e.g. quotes), the search is restricted to the current line only.
     /// For asymmetric characters (e.g. brackets), the search spans the entire buffer.
+    #[allow(dead_code)]
     pub(crate) fn range_inside_current_pair(
         &self,
         open_char: char,
         close_char: char,
     ) -> Option<Range<usize>> {
-        let only_search_current_line: bool = open_char == close_char;
-        let find_range_between_pair_at_position = |pos| {
-            self.range_between_matching_pair_at_pos(
-                pos,
-                only_search_current_line,
-                open_char,
-                close_char,
-            )
-        };
-
-        // First try to find pair from current cursor position
-        find_range_between_pair_at_position(self.cursor().head()).or_else(|| {
-            // Second try, if cursor is positioned just before an opening character,
-            // treat it as being "inside" that pair and try from the next position
-            self.grapheme_right()
-                .starts_with(open_char)
-                .then(|| find_range_between_pair_at_position(self.grapheme_right_index()))
-                .flatten()
-        })
+        range_inside_current_pair_at(&self.lines, self.cursor().head(), open_char, close_char)
     }
 
     /// Returns `Some(Range<usize>)` for the range inside the next pair
@@ -961,131 +898,34 @@ impl LineBuffer {
     ///
     /// For symmetric characters (e.g. quotes), the search is restricted to the current line only.
     /// For asymmetric characters (e.g. brackets), the search spans the entire buffer.
+    #[allow(dead_code)]
     pub(crate) fn range_inside_next_pair(
         &self,
         open_char: char,
         close_char: char,
     ) -> Option<Range<usize>> {
-        let only_search_current_line: bool = open_char == close_char;
-
-        // Find the next opening character, including the current position
-        let open_pair_index = if self.grapheme_right().starts_with(open_char) {
-            self.cursor().head()
-        } else {
-            self.find_char_right(open_char, only_search_current_line)?
-        };
-
-        self.range_between_matching_pair_at_pos(
-            self.grapheme_right_index_from_pos(open_pair_index),
-            only_search_current_line,
-            open_char,
-            close_char,
-        )
-    }
-
-    /// Returns `Some(Range<usize>)` for the range inside the pair `open_char`
-    /// and `close_char` surrounding the cursor position NOT including the character
-    /// at the current cursor position, or `None` if no valid pair is found.
-    ///
-    /// This is the underlying algorithm used by both `range_inside_current_pair` and
-    /// `range_inside_next_pair`.
-    /// It uses a forward-first search approach:
-    /// 1. Search forward from cursor to find the closing character (ignoring nested pairs)
-    /// 2. Search backward from closing to find the matching opening character
-    /// 3. Return the range between them
-    fn range_between_matching_pair_at_pos(
-        &self,
-        position: usize,
-        only_search_current_line: bool,
-        open_char: char,
-        close_char: char,
-    ) -> Option<Range<usize>> {
-        let search_range = if only_search_current_line {
-            self.current_line_range()
-        } else {
-            0..self.lines.len()
-        };
-
-        let after_cursor = &self.lines[position..search_range.end];
-        let close_pair_index_after_cursor =
-            Self::find_index_of_matching_pair(after_cursor, open_char, close_char, false)?;
-        let close_char_index_in_buffer = position + close_pair_index_after_cursor;
-
-        let start_to_close_char = &self.lines[search_range.start..close_char_index_in_buffer];
-
-        Self::find_index_of_matching_pair(start_to_close_char, open_char, close_char, true).map(
-            |open_char_index_from_start| {
-                let open_char_index_in_buffer = search_range.start + open_char_index_from_start;
-                (open_char_index_in_buffer + open_char.len_utf8())..close_char_index_in_buffer
-            },
-        )
-    }
-
-    /// Find the index of a pair character that matches the nesting depth at the
-    /// start or end of `slice` using depth counting to handle nested pairs.
-    /// Helper for [`LineBuffer::range_between_matching_pair_at_pos`]
-    ///
-    /// If `search_backwards` is false:
-    /// Find close_char at same level of nesting as start of slice.
-    ///
-    /// If `search_backwards` is true:
-    /// Find open_char at same level of nesting as end of slice.
-    ///
-    /// Returns index of the open or closing character that matches the start of slice,
-    /// or `None` if not found.
-    fn find_index_of_matching_pair(
-        slice: &str,
-        open_char: char,
-        close_char: char,
-        search_backwards: bool,
-    ) -> Option<usize> {
-        let mut depth = 0;
-        let mut graphemes: Vec<(usize, &str)> = slice.grapheme_indices(true).collect();
-
-        if search_backwards {
-            graphemes.reverse();
-        }
-
-        let (target, increment) = if search_backwards {
-            (open_char, close_char)
-        } else {
-            (close_char, open_char)
-        };
-
-        for (index, grapheme) in graphemes {
-            if let Some(char) = grapheme.chars().next() {
-                if char == target {
-                    if depth == 0 {
-                        return Some(index);
-                    }
-                    depth -= 1;
-                } else if char == increment && index > 0 {
-                    depth += 1;
-                }
-            }
-        }
-        None
+        range_inside_next_pair_at(&self.lines, self.cursor().head(), open_char, close_char)
     }
 
     /// Returns `Some(Range<usize>)` for the range inside pair in `pair_group`
     /// at cursor position including pair of character at current cursor position,
-    /// or `None` if cursor is not inside or at a pair included in `pair_group.
+    /// or `None` if cursor is not inside or at a pair included in `pair_group`.
     ///
     /// If the opening and closing char in the pair are equal then search is
     /// restricted to the current line.
     ///
     /// If multiple pair types are found in the buffer or line, return the innermost
     /// pair that surrounds the cursor. Handles empty quotes as zero-length ranges inside quote.
+    #[allow(dead_code)]
     pub(crate) fn range_inside_current_pair_in_group(
         &self,
         matching_pair_group: &[(char, char)],
     ) -> Option<Range<usize>> {
-        matching_pair_group
-            .iter()
-            .filter_map(|(open_char, close_char)| {
-                self.range_inside_current_pair(*open_char, *close_char)
-            })
-            .min_by_key(|range| range.len())
+        range_inside_current_pair_in_group_at(
+            &self.lines,
+            self.cursor().head(),
+            matching_pair_group,
+        )
     }
 
     /// Returns `Some(Range<usize>)` for the range inside the next pair in `pair_group`
@@ -1097,61 +937,25 @@ impl LineBuffer {
     /// If multiple pair types are found in the buffer or line, return the innermost
     /// pair that surrounds the cursor. Handles empty pairs as zero-length ranges
     /// inside pair (this enables caller to still get the location of the pair).
+    #[allow(dead_code)]
     pub(crate) fn range_inside_next_pair_in_group(
         &self,
         matching_pair_group: &[(char, char)],
     ) -> Option<Range<usize>> {
-        matching_pair_group
-            .iter()
-            .filter_map(|(open_char, close_char)| {
-                self.range_inside_next_pair(*open_char, *close_char)
-            })
-            .min_by_key(|range| range.start)
+        range_inside_next_pair_in_group_at(&self.lines, self.cursor().head(), matching_pair_group)
     }
 
     /// Get the range of the current big word (WORD) at cursor position
+    #[allow(dead_code)]
     pub(crate) fn current_big_word_range(&self) -> Range<usize> {
-        // Trailing boundary of the big WORD under/after the cursor (grapheme-safe
-        // end, unlike the old `*_end_index + 1` which stepped one *byte*).
-        let end = self.word_boundary(WordKind::LongWord, WordEdge::End, Direction::Forward);
-
-        let mut left_index = 0;
-        for (i, char) in self.lines[..end].char_indices().rev() {
-            if char.is_whitespace() {
-                left_index = i + char.len_utf8();
-                break;
-            }
-        }
-        left_index..end
+        current_big_word_range_at(&self.lines, self.cursor().head())
     }
 
     /// Return range of `range` expanded with neighbouring whitespace for "around" operations
     /// Prioritizes whitespace after the word, falls back to whitespace before if none after
+    #[allow(dead_code)]
     pub(crate) fn expand_range_with_whitespace(&self, range: Range<usize>) -> Range<usize> {
-        let end = self.next_non_whitespace_index(range.end);
-        let start = if end == range.end {
-            self.prev_non_whitespace_index(range.start)
-        } else {
-            range.start
-        };
-        start..end
-    }
-
-    /// Return next non-whitespace character index after `pos`
-    fn next_non_whitespace_index(&self, pos: usize) -> usize {
-        self.lines[pos..]
-            .char_indices()
-            .find(|(_, char)| !char.is_whitespace())
-            .map_or(self.lines.len(), |(i, _)| pos + i)
-    }
-
-    /// Extend range leftward to include leading whitespace
-    fn prev_non_whitespace_index(&self, pos: usize) -> usize {
-        self.lines[..pos]
-            .char_indices()
-            .rev()
-            .find(|(_, char)| !char.is_whitespace())
-            .map_or(0, |(i, char)| i + char.len_utf8())
+        expand_range_with_whitespace_at(&self.lines, range)
     }
 }
 
@@ -1163,7 +967,202 @@ fn on_whitespace_at(buf: &str, pos: usize) -> bool {
         .unwrap_or(false)
 }
 
-fn find_char_right_at(buf: &str, head: usize, c: char, current_line: bool) -> Option<usize> {
+pub(crate) fn current_whitespace_range_at(buf: &str, pos: usize) -> Option<Range<usize>> {
+    let range_start = prev_non_whitespace_index(buf, pos);
+    if on_whitespace_at(buf, pos) {
+        let range_end = next_non_whitespace_index(buf, pos);
+        Some(range_start..range_end)
+    } else if !buf.is_empty()
+        && pos == buf.len()
+        && buf.chars().last().is_some_and(char::is_whitespace)
+    {
+        Some(range_start..pos)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn current_big_word_range_at(buf: &str, pos: usize) -> Range<usize> {
+    let end = word::locate_word(
+        buf,
+        pos,
+        WordKind::LongWord,
+        WordEdge::End,
+        Direction::Forward,
+    );
+
+    let mut left_index = 0;
+    for (i, ch) in buf[..end].char_indices().rev() {
+        if ch.is_whitespace() {
+            left_index = i + ch.len_utf8();
+            break;
+        }
+    }
+    left_index..end
+}
+
+pub(crate) fn expand_range_with_whitespace_at(buf: &str, range: Range<usize>) -> Range<usize> {
+    let end = next_non_whitespace_index(buf, range.end);
+    let start = if end == range.end {
+        prev_non_whitespace_index(buf, range.start)
+    } else {
+        range.start
+    };
+    start..end
+}
+
+fn next_non_whitespace_index(buf: &str, pos: usize) -> usize {
+    buf[pos..]
+        .char_indices()
+        .find(|(_, ch)| !ch.is_whitespace())
+        .map_or(buf.len(), |(i, _)| pos + i)
+}
+
+fn prev_non_whitespace_index(buf: &str, pos: usize) -> usize {
+    buf[..pos]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| !ch.is_whitespace())
+        .map_or(0, |(i, ch)| i + ch.len_utf8())
+}
+
+fn range_inside_current_pair_at(
+    buf: &str,
+    pos: usize,
+    open_char: char,
+    close_char: char,
+) -> Option<Range<usize>> {
+    let only_search_current_line = open_char == close_char;
+    let find_at = |p| {
+        range_between_matching_pair_at_pos(buf, p, only_search_current_line, open_char, close_char)
+    };
+
+    find_at(pos).or_else(|| {
+        let next = next_grapheme_boundary(buf, pos);
+        buf[pos..next]
+            .starts_with(open_char)
+            .then(|| find_at(next))
+            .flatten()
+    })
+}
+
+fn range_inside_next_pair_at(
+    buf: &str,
+    pos: usize,
+    open_char: char,
+    close_char: char,
+) -> Option<Range<usize>> {
+    let only_search_current_line = open_char == close_char;
+    let next = next_grapheme_boundary(buf, pos);
+    let open_pair_index = if buf[pos..next].starts_with(open_char) {
+        pos
+    } else {
+        find_char_right_at(buf, pos, open_char, only_search_current_line)?
+    };
+
+    range_between_matching_pair_at_pos(
+        buf,
+        next_grapheme_boundary(buf, open_pair_index),
+        only_search_current_line,
+        open_char,
+        close_char,
+    )
+}
+
+fn range_between_matching_pair_at_pos(
+    buf: &str,
+    position: usize,
+    only_search_current_line: bool,
+    open_char: char,
+    close_char: char,
+) -> Option<Range<usize>> {
+    let search_range = if only_search_current_line {
+        line::line_range(buf, position)
+    } else {
+        0..buf.len()
+    };
+
+    let after_cursor = &buf[position..search_range.end];
+    let close_pair_index_after_cursor =
+        find_index_of_matching_pair(after_cursor, open_char, close_char, false)?;
+    let close_char_index_in_buffer = position + close_pair_index_after_cursor;
+
+    let start_to_close_char = &buf[search_range.start..close_char_index_in_buffer];
+
+    find_index_of_matching_pair(start_to_close_char, open_char, close_char, true).map(
+        |open_char_index_from_start| {
+            let open_char_index_in_buffer = search_range.start + open_char_index_from_start;
+            (open_char_index_in_buffer + open_char.len_utf8())..close_char_index_in_buffer
+        },
+    )
+}
+
+fn find_index_of_matching_pair(
+    slice: &str,
+    open_char: char,
+    close_char: char,
+    search_backwards: bool,
+) -> Option<usize> {
+    let mut depth = 0;
+    let mut graphemes: Vec<(usize, &str)> = slice.grapheme_indices(true).collect();
+
+    if search_backwards {
+        graphemes.reverse();
+    }
+
+    let (target, increment) = if search_backwards {
+        (open_char, close_char)
+    } else {
+        (close_char, open_char)
+    };
+
+    for (index, grapheme) in graphemes {
+        if let Some(ch) = grapheme.chars().next() {
+            if ch == target {
+                if depth == 0 {
+                    return Some(index);
+                }
+                depth -= 1;
+            } else if ch == increment && index > 0 {
+                depth += 1;
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn range_inside_current_pair_in_group_at(
+    buf: &str,
+    pos: usize,
+    matching_pair_group: &[(char, char)],
+) -> Option<Range<usize>> {
+    matching_pair_group
+        .iter()
+        .filter_map(|(open_char, close_char)| {
+            range_inside_current_pair_at(buf, pos, *open_char, *close_char)
+        })
+        .min_by_key(|range| range.len())
+}
+
+pub(crate) fn range_inside_next_pair_in_group_at(
+    buf: &str,
+    pos: usize,
+    matching_pair_group: &[(char, char)],
+) -> Option<Range<usize>> {
+    matching_pair_group
+        .iter()
+        .filter_map(|(open_char, close_char)| {
+            range_inside_next_pair_at(buf, pos, *open_char, *close_char)
+        })
+        .min_by_key(|range| range.start)
+}
+
+pub(crate) fn find_char_right_at(
+    buf: &str,
+    head: usize,
+    c: char,
+    current_line: bool,
+) -> Option<usize> {
     let char_offset = next_grapheme_boundary(buf, head);
     let range = if current_line {
         char_offset..line::line_range(buf, head).end
@@ -1173,7 +1172,12 @@ fn find_char_right_at(buf: &str, head: usize, c: char, current_line: bool) -> Op
     buf[range].find(c).map(|index| index + char_offset)
 }
 
-fn find_char_left_at(buf: &str, cursor: Cursor, c: char, current_line: bool) -> Option<usize> {
+pub(crate) fn find_char_left_at(
+    buf: &str,
+    cursor: Cursor,
+    c: char,
+    current_line: bool,
+) -> Option<usize> {
     let caret = cursor.caret(buf);
     let range = if current_line {
         line::line_range(buf, cursor.head()).start..caret
