@@ -66,6 +66,8 @@ sqlite-dynlib = ["rusqlite", "serde_json", "_sqlite"]
 _sqlite = []
 system_clipboard = ["arboard"]
 libc = ["crossterm/libc"]
+# Multiple cursors. Adds `MultiCursor`; the default single-cursor path is unchanged.
+multicursor = []
 
 [[example]]
 name = "cwd_aware_hinter"

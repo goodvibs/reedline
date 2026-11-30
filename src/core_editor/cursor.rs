@@ -255,7 +255,7 @@ impl Cursor {
     /// `target`'s grapheme is covered; a `Bar` (emacs / Between) cursor places the
     /// head exactly on `target`. It only affects the forward head — a backward
     /// range already covers `target` at its low end, and a collapse ignores it.
-    pub fn put_cursor(
+    pub(crate) fn put_cursor(
         self,
         buf: &str,
         target: usize,

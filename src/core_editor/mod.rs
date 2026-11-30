@@ -1,5 +1,6 @@
 mod clip_buffer;
 mod cursor;
+mod cursor_set;
 mod edit_stack;
 mod editor;
 mod graphemes;
