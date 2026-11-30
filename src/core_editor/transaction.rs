@@ -7,7 +7,6 @@ use super::cursor_set::CursorSet;
 
 /// Where a cursor should be placed relative to its edit's post-replacement span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum PostEditCursor {
     /// Point cursor at the start of the replacement.
     Start,
@@ -248,7 +247,6 @@ pub fn apply_single_edit(buf: &mut String, edit: &Edit<'_>) -> Result<Cursor, Tr
 
 /// How [`apply_edits`] handles overlapping edit ranges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum OverlapPolicy {
     /// Reject any overlapping edits (`prev.range.end > next.range.start`) with
     /// [`TransactionError::Overlapping`]. Touching ranges are allowed.

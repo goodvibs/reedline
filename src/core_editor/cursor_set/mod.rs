@@ -10,13 +10,10 @@ mod multi;
 pub use multi::{MultiCursor, MultiCursorError};
 
 #[cfg(feature = "multicursor")]
-#[allow(dead_code)]
 pub type ActiveCursors = MultiCursor;
 #[cfg(not(feature = "multicursor"))]
-#[allow(dead_code)]
 pub type ActiveCursors = SingleCursor;
 
-#[allow(dead_code)]
 pub trait CursorSet: Clone + Default + fmt::Debug + PartialEq + Eq {
     fn primary(&self) -> Cursor;
 

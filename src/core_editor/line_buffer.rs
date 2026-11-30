@@ -2,12 +2,15 @@ use {
     crate::{
         core_editor::{
             cursor::Cursor,
+            cursor_set::{ActiveCursors, CursorSet},
             graphemes::{next_grapheme_boundary, prev_grapheme_boundary},
-            line, word,
+            line,
+            transaction::{Edit, OverlapPolicy, PostEditCursor},
+            word,
         },
         enums::{Direction, WordEdge, WordKind},
     },
-    std::{convert::From, ops::Range},
+    std::{borrow::Cow, convert::From, ops::Range},
     unicode_segmentation::UnicodeSegmentation,
 };
 
@@ -24,15 +27,17 @@ use {
 /// the `line` and `word` modules and the rest policies). Do not drop those
 /// guards on the assumption that the buffer is CR-free.
 #[derive(Debug, PartialEq, Eq, Clone, Default)]
-pub struct LineBuffer {
+pub struct LineBuffer<C: CursorSet = ActiveCursors> {
     lines: String,
     /// The cursor as a (possibly empty) range. An empty cursor (anchor == head)
     /// is a plain insertion point; a wider one carries the active selection.
     /// Single source of truth — the old `insertion_point` + `selection_anchor`
     /// pair collapsed into this.
-    cursor: Cursor,
+    cursors: C,
 }
 
+// Constructors and conversions live on the concrete default `LineBuffer` type,
+// so `LineBuffer::new()` and `LineBuffer::from(..)` infer `C` at call sites.
 impl From<&str> for LineBuffer {
     fn from(input: &str) -> Self {
         let mut line_buffer = LineBuffer::new();
@@ -46,40 +51,50 @@ impl LineBuffer {
     pub fn new() -> LineBuffer {
         Self::default()
     }
+}
 
+impl<C: CursorSet> LineBuffer<C> {
     /// Check to see if the line buffer is empty
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }
 
-    /// Check if the line buffer is valid utf-8 and the cursor sits on a valid grapheme boundary
+    /// Check if the line buffer is valid utf-8 and all cursors sit on valid grapheme boundaries
     pub fn is_valid(&self) -> bool {
-        self.lines.is_char_boundary(self.insertion_point())
-            && (self
-                .lines
-                .grapheme_indices(true)
-                .any(|(i, _)| i == self.insertion_point())
-                || self.insertion_point() == self.lines.len())
-            && std::str::from_utf8(self.lines.as_bytes()).is_ok()
+        if std::str::from_utf8(self.lines.as_bytes()).is_err() {
+            return false;
+        }
+        let is_valid_pos = |pos: usize| {
+            self.lines.is_char_boundary(pos)
+                && (pos == self.lines.len()
+                    || self.lines.grapheme_indices(true).any(|(i, _)| i == pos))
+        };
+        self.cursors.cursors().iter().all(|c| {
+            is_valid_pos(c.head()) && is_valid_pos(c.anchor()) && is_valid_pos(c.caret(&self.lines))
+        })
     }
 
     #[cfg(test)]
     fn assert_valid(&self) {
         assert!(
-            self.lines.is_char_boundary(self.insertion_point()),
-            "Not on valid char boundary"
-        );
-        assert!(
-            self.lines
-                .grapheme_indices(true)
-                .any(|(i, _)| i == self.insertion_point())
-                || self.insertion_point() == self.lines.len(),
-            "Not on valid grapheme"
-        );
-        assert!(
             std::str::from_utf8(self.lines.as_bytes()).is_ok(),
             "Not valid utf-8"
         );
+        let assert_valid_pos = |pos: usize| {
+            assert!(
+                self.lines.is_char_boundary(pos),
+                "Not on valid char boundary"
+            );
+            assert!(
+                self.lines.grapheme_indices(true).any(|(i, _)| i == pos) || pos == self.lines.len(),
+                "Not on valid grapheme"
+            );
+        };
+        for c in self.cursors.cursors() {
+            assert_valid_pos(c.head());
+            assert_valid_pos(c.anchor());
+            assert_valid_pos(c.caret(&self.lines));
+        }
     }
 
     /// Gets the current edit position — the caret, i.e. the left edge of the
@@ -106,17 +121,33 @@ impl LineBuffer {
     /// anchor fixed. ([`Cursor::move_head`] alone would turn a point into a
     /// spurious selection.)
     fn set_head(&mut self, head: usize) {
-        self.cursor = if self.cursor.is_empty() {
-            Cursor::point(head)
-        } else {
-            self.cursor.move_head(head)
-        };
+        let cursor = move_cursor_head(self.cursor(), head);
+        self.cursors.set_primary(cursor);
+    }
+
+    /// Returns a reference to the underlying cursor set.
+    #[allow(dead_code)]
+    pub(crate) fn cursors(&self) -> &C {
+        &self.cursors
+    }
+
+    /// Returns a mutable reference to the underlying cursor set.
+    #[allow(dead_code)]
+    pub(crate) fn cursors_mut(&mut self) -> &mut C {
+        &mut self.cursors
+    }
+
+    /// Transforms every cursor in the cursor set using read-only access to the
+    /// buffer text, normalizing and merging any colliding cursors.
+    pub(crate) fn map_cursors(&mut self, mut f: impl FnMut(&str, Cursor) -> Cursor) {
+        let buf = self.lines.as_str();
+        self.cursors.map_all(|c| f(buf, c));
     }
 
     /// Returns the cursor as a [`Cursor`] (anchor + head), reflecting any
     /// active selection.
     pub(crate) fn cursor(&self) -> Cursor {
-        self.cursor
+        self.cursors.primary()
     }
 
     /// Sets the cursor to the given [`Cursor`]. An empty cursor (anchor == head)
@@ -125,27 +156,28 @@ impl LineBuffer {
     /// ## Unicode safety:
     /// Not checked, improper use may cause panics in following operations
     pub(crate) fn set_cursor(&mut self, cursor: Cursor) {
-        self.cursor = cursor;
+        self.cursors.set_primary(cursor);
     }
 
     /// The current selection anchor, if any. `Some(pos)` while a selection is
     /// active; `None` otherwise.
     pub fn selection_anchor(&self) -> Option<usize> {
-        (!self.cursor.is_empty()).then(|| self.cursor.anchor())
+        (!self.cursor().is_empty()).then(|| self.cursor().anchor())
     }
 
     /// Sets the selection anchor without moving the cursor head.
     pub fn set_selection_anchor(&mut self, anchor: Option<usize>) {
-        let head = self.cursor.head();
-        self.cursor = match anchor {
+        let head = self.cursor().head();
+        let cursor = match anchor {
             Some(anchor) => Cursor::new(anchor, head),
             None => Cursor::point(head),
         };
+        self.cursors.set_primary(cursor);
     }
 
     /// Clears any active selection. The cursor head is unchanged.
     pub fn clear_selection(&mut self) {
-        self.cursor = Cursor::point(self.cursor.head());
+        self.cursors.map_all(|c| Cursor::point(c.head()));
     }
 
     /// Collapse any selection to a zero-width point at the **caret** — the
@@ -158,7 +190,7 @@ impl LineBuffer {
     /// grapheme under the caret instead of overshooting into the selection. A
     /// no-op when the cursor is already a point.
     pub(crate) fn collapse_to_caret(&mut self) {
-        self.cursor = Cursor::point(self.insertion_point());
+        self.map_cursors(|buf, c| Cursor::point(c.caret(buf)));
     }
 
     /// The selected byte range, ascending, or `None` for a point cursor.
@@ -179,10 +211,23 @@ impl LineBuffer {
     /// [`clear_selection`](Self::clear_selection): that one collapses to the
     /// head, which under `Block` sits one grapheme past the visible position.
     pub(crate) fn delete_selection(&mut self) {
-        if let Some((start, end)) = self.get_selection() {
-            self.clear_range_safe(start..end);
-            self.collapse_to_caret();
-        }
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Reject, |buf, c| {
+                if c.is_empty() {
+                    Edit {
+                        range: c.head()..c.head(),
+                        replacement: Cow::Borrowed(""),
+                        cursor: PostEditCursor::Start,
+                    }
+                } else {
+                    Edit {
+                        range: c.start()..c.end().min(buf.len()),
+                        replacement: Cow::Borrowed(""),
+                        cursor: PostEditCursor::Start,
+                    }
+                }
+            })
+            .expect("cursors in LineBuffer are sorted, disjoint, and on char boundaries");
     }
 
     /// Moves the cursor head to `pos`. If `select` is true, preserves any
@@ -195,11 +240,12 @@ impl LineBuffer {
         // `select` on a point uses `move_head`, which plants the anchor at the
         // old head (the degenerate anchor) and so opens a selection — exactly
         // the old "plant anchor at insertion_point if none" behavior.
-        self.cursor = if select {
-            self.cursor.move_head(pos)
+        let cursor = if select {
+            self.cursor().move_head(pos)
         } else {
             Cursor::point(pos)
         };
+        self.cursors.set_primary(cursor);
     }
 
     /// Output the current line in the multiline buffer
@@ -210,21 +256,22 @@ impl LineBuffer {
     /// Set to a single line of `buffer` and reset the `InsertionPoint` cursor to the end
     pub fn set_buffer(&mut self, buffer: String) {
         self.lines = buffer;
-        self.set_head(self.lines.len());
+        self.cursors.collapse_to_primary();
+        self.cursors.set_primary(Cursor::point(self.lines.len()));
     }
 
     /// Calculates the current the user is on
     ///
     /// Zero-based index
     pub fn line(&self) -> usize {
-        self.lines[..self.cursor.head()].matches('\n').count()
+        self.lines[..self.cursor().head()].matches('\n').count()
     }
 
     /// Calculates the grapheme index in the line the cursor head is on.
     ///
     /// Zero-based index
     pub fn col(&self) -> usize {
-        self.lines[self.line_start_index()..self.cursor.head()]
+        self.lines[self.line_start_index()..self.cursor().head()]
             .grapheme_indices(true)
             .count()
     }
@@ -241,19 +288,19 @@ impl LineBuffer {
 
     /// Reset the insertion point to the start of the buffer
     pub fn move_to_start(&mut self) {
-        self.set_head(0);
+        self.cursors.map_all(|c| move_cursor_head(c, 0));
     }
 
     /// Byte offset of the first character on the line containing the cursor.
     ///
     /// Returns 0 for the first line. Pure accessor — does not mutate state.
     pub fn line_start_index(&self) -> usize {
-        line::start_of_line(&self.lines, self.cursor.head())
+        line::start_of_line(&self.lines, self.cursor().head())
     }
 
     /// Move the cursor before the first character of the line
     pub fn move_to_line_start(&mut self) {
-        self.set_head(self.line_start_index());
+        self.map_cursors(|buf, c| move_cursor_head(c, line::start_of_line(buf, c.head())));
     }
 
     /// Byte offset of the first non-whitespace character on the line
@@ -262,15 +309,12 @@ impl LineBuffer {
     /// newline exists, returns the buffer length. Pure accessor — does not
     /// mutate state.
     pub fn line_non_blank_start_index(&self) -> usize {
-        let line_start = self.line_start_index();
-        self.lines[line_start..]
-            .find(|c: char| !c.is_whitespace() || c == '\n')
-            .map_or(self.lines.len(), |offset| line_start + offset)
+        line_non_blank_start_at(&self.lines, self.cursor().head())
     }
 
     /// Move the cursor before the first non whitespace character of the line
     pub fn move_to_line_non_blank_start(&mut self) {
-        self.set_head(self.line_non_blank_start_index());
+        self.map_cursors(|buf, c| move_cursor_head(c, line_non_blank_start_at(buf, c.head())));
     }
 
     /// Move cursor position to the end of the line
@@ -278,12 +322,13 @@ impl LineBuffer {
     /// Insertion will append to the line.
     /// Cursor on top of the potential `\n` or `\r` of `\r\n`
     pub fn move_to_line_end(&mut self) {
-        self.set_head(self.find_current_line_end());
+        self.map_cursors(|buf, c| move_cursor_head(c, line::end_of_line(buf, c.head())));
     }
 
     /// Set the insertion point *behind* the last character.
     pub fn move_to_end(&mut self) {
-        self.set_head(self.lines.len());
+        let len = self.lines.len();
+        self.cursors.map_all(|c| move_cursor_head(c, len));
     }
 
     /// Get the length of the buffer
@@ -297,17 +342,17 @@ impl LineBuffer {
     /// - end of buffer (`len()`)
     /// - `\n` or `\r\n` (on the first byte)
     pub fn find_current_line_end(&self) -> usize {
-        line::end_of_line(&self.lines, self.cursor.head())
+        line::end_of_line(&self.lines, self.cursor().head())
     }
 
     /// Cursor position *behind* the next unicode grapheme to the right
     pub fn grapheme_right_index(&self) -> usize {
-        self.grapheme_right_index_from_pos(self.cursor.head())
+        self.grapheme_right_index_from_pos(self.cursor().head())
     }
 
     /// Cursor position *in front of* the next unicode grapheme to the left
     pub fn grapheme_left_index(&self) -> usize {
-        self.grapheme_left_index_from_pos(self.cursor.head())
+        self.grapheme_left_index_from_pos(self.cursor().head())
     }
 
     /// Cursor position *behind* the next unicode grapheme to the right from the given position
@@ -325,28 +370,28 @@ impl LineBuffer {
     /// `*_index` scans collapsed into. Returns the bar boundary; these buffer
     /// edits work in gap (bar) terms, so caret geometry doesn't apply.
     fn word_boundary(&self, kind: WordKind, edge: WordEdge, direction: Direction) -> usize {
-        word::locate_word(&self.lines, self.cursor.head(), kind, edge, direction)
+        word::locate_word(&self.lines, self.cursor().head(), kind, edge, direction)
     }
 
     /// Returns true if cursor is at the end of the buffer with preceding whitespace.
     fn at_end_of_line_with_preceding_whitespace(&self) -> bool {
         !self.is_empty() // No point checking if empty
-        && self.cursor.head() == self.lines.len()
+        && self.cursor().head() == self.lines.len()
         && self.lines.chars().last().is_some_and(|c| c.is_whitespace())
     }
 
     /// Cursor position at the end of the current whitespace block.
     fn current_whitespace_end_index(&self) -> usize {
-        self.lines[self.cursor.head()..]
+        self.lines[self.cursor().head()..]
             .char_indices()
             .find(|(_, ch)| !ch.is_whitespace())
-            .map(|(i, _)| self.cursor.head() + i)
+            .map(|(i, _)| self.cursor().head() + i)
             .unwrap_or(self.lines.len())
     }
 
     /// Cursor position at the start of the current whitespace block.
     fn current_whitespace_start_index(&self) -> usize {
-        self.lines[..self.cursor.head()]
+        self.lines[..self.cursor().head()]
             .char_indices()
             .rev()
             .find(|(_, ch)| !ch.is_whitespace())
@@ -363,7 +408,7 @@ impl LineBuffer {
             let range_end = self.current_whitespace_end_index();
             Some(range_start..range_end)
         } else if self.at_end_of_line_with_preceding_whitespace() {
-            Some(range_start..self.cursor.head())
+            Some(range_start..self.cursor().head())
         } else {
             None
         }
@@ -371,18 +416,28 @@ impl LineBuffer {
 
     /// Move cursor position *behind* the next unicode grapheme to the right
     pub fn move_right(&mut self) {
-        self.set_head(self.grapheme_right_index());
+        self.map_cursors(|buf, c| move_cursor_head(c, next_grapheme_boundary(buf, c.head())));
     }
 
     /// Move cursor position *in front of* the next unicode grapheme to the left
     pub fn move_left(&mut self) {
-        self.set_head(self.grapheme_left_index());
+        self.map_cursors(|buf, c| move_cursor_head(c, prev_grapheme_boundary(buf, c.head())));
     }
 
     ///Insert a single character at the insertion point and move right
     pub fn insert_char(&mut self, c: char) {
-        self.lines.insert(self.cursor.head(), c);
-        self.move_right();
+        let mut encoded = [0u8; 4];
+        let s: &str = c.encode_utf8(&mut encoded);
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Reject, |_, cursor| {
+                let pos = cursor.head();
+                Edit {
+                    range: pos..pos,
+                    replacement: Cow::Borrowed(s),
+                    cursor: PostEditCursor::End,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted, disjoint, and on char boundaries");
     }
 
     /// Insert `&str` at the cursor position in the current line.
@@ -392,8 +447,16 @@ impl LineBuffer {
     /// ## Unicode safety:
     /// Does not validate the incoming string or the current cursor position
     pub fn insert_str(&mut self, string: &str) {
-        self.lines.insert_str(self.insertion_point(), string);
-        self.set_head(self.insertion_point() + string.len());
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Reject, |buf, cursor| {
+                let pos = cursor.caret(buf);
+                Edit {
+                    range: pos..pos,
+                    replacement: Cow::Borrowed(string),
+                    cursor: PostEditCursor::End,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted, disjoint, and on char boundaries");
     }
 
     /// Inserts a newline character (`'\n'`) into the buffer at the current
@@ -408,7 +471,8 @@ impl LineBuffer {
     /// Empty buffer and reset cursor
     pub fn clear(&mut self) {
         self.lines = String::new();
-        self.set_head(0);
+        self.cursors.collapse_to_primary();
+        self.cursors.set_primary(Cursor::point(0));
     }
 
     /// Clear everything beginning at the cursor to the right/end.
@@ -418,7 +482,16 @@ impl LineBuffer {
         // callers (`cut_from_end`) copy the slice from `insertion_point()`, so a
         // Block/selection cursor (head past the caret) would otherwise leave the
         // covered grapheme behind while reporting it as cut.
-        self.lines.truncate(self.insertion_point());
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let pos = cursor.caret(buf);
+                Edit {
+                    range: pos..buf.len(),
+                    replacement: Cow::Borrowed(""),
+                    cursor: PostEditCursor::Start,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Clear beginning at the cursor up to the end of the line.
@@ -426,34 +499,53 @@ impl LineBuffer {
     pub fn clear_to_line_end(&mut self) {
         // Caret-anchored to match the slice `cut_to_line_end` copies; see
         // `clear_to_end`.
-        self.clear_range(self.insertion_point()..self.find_current_line_end());
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let pos = cursor.caret(buf);
+                let end = line::end_of_line(buf, cursor.head());
+                Edit {
+                    range: pos..end.max(pos),
+                    replacement: Cow::Borrowed(""),
+                    cursor: PostEditCursor::Start,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Clear from the start of the buffer to the cursor.
     /// Keeps the cursor at the beginning of the line/buffer.
     pub fn clear_to_insertion_point(&mut self) {
-        self.clear_range(..self.cursor.head());
-        self.set_head(0);
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |_, cursor| Edit {
+                range: 0..cursor.head(),
+                replacement: Cow::Borrowed(""),
+                cursor: PostEditCursor::Start,
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Clear all contents between `start` and `end` and change insertion point if necessary.
     ///
-    /// If the cursor is located between `start` and `end` it is adjusted to `start`.
-    /// If the cursor is located after `end` it is adjusted to stay at its current char boundary.
+    /// If a cursor endpoint is located between `start` and `end` it is adjusted to `start`.
+    /// If a cursor endpoint is located after `end` it is adjusted to stay at its current char boundary.
     pub fn clear_range_safe(&mut self, range: Range<usize>) {
         let (start, end) = if range.start > range.end {
             (range.end, range.start)
         } else {
             (range.start, range.end)
         };
-        if self.cursor.head() <= start {
-            // No action necessary
-        } else if self.cursor.head() < end {
-            self.set_head(start);
-        } else {
-            // Insertion point after end
-            self.set_head(self.cursor.head() - (end - start));
-        }
+        let removed = end - start;
+        let adjust = |pos: usize| {
+            if pos <= start {
+                pos
+            } else if pos < end {
+                start
+            } else {
+                pos - removed
+            }
+        };
+        self.cursors
+            .map_all(|c| Cursor::new(adjust(c.anchor()), adjust(c.head())));
         self.clear_range(start..end);
     }
 
@@ -479,62 +571,43 @@ impl LineBuffer {
 
     /// Checks to see if the current edit position is pointing to whitespace
     pub fn on_whitespace(&self) -> bool {
-        self.lines[self.cursor.head()..]
-            .chars()
-            .next()
-            .map(char::is_whitespace)
-            .unwrap_or(false)
+        on_whitespace_at(&self.lines, self.cursor().head())
     }
 
     /// Get the grapheme immediately to the right of the cursor, if any
     pub fn grapheme_right(&self) -> &str {
-        &self.lines[self.cursor.head()..self.grapheme_right_index()]
+        &self.lines[self.cursor().head()..self.grapheme_right_index()]
     }
 
     /// Get the grapheme immediately to the left of the cursor, if any
     pub fn grapheme_left(&self) -> &str {
-        &self.lines[self.grapheme_left_index()..self.cursor.head()]
+        &self.lines[self.grapheme_left_index()..self.cursor().head()]
     }
 
     /// Gets the range of the word the current edit position is pointing to
     pub fn current_word_range(&self) -> Range<usize> {
-        // Trailing boundary of the word under/after the cursor (bar geometry).
-        let right_index = self.word_boundary(WordKind::Unicode, WordEdge::End, Direction::Forward);
-        let left_index = self.lines[..right_index]
-            .split_word_bound_indices()
-            .rfind(|(_, word)| !is_whitespace_str(word))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-
-        left_index..right_index
+        current_word_range_at(&self.lines, self.cursor().head())
     }
 
-    /// Range over the line containing byte `pos`.
-    ///
-    /// Starts on the first character after the previous line feed and is an
-    /// exclusive range extending beyond the carriage return and line feed
-    /// characters terminating the line.
-    fn line_range_at(&self, pos: usize) -> Range<usize> {
-        let start = self.lines[..pos].rfind('\n').map_or(0, |offset| offset + 1);
-        let end = self.lines[pos..]
-            .find('\n')
-            .map_or_else(|| self.lines.len(), |i| i + pos + 1);
-        start..end
-    }
-
-    /// Range over the current line (the one the cursor head is on). See
-    /// `line_range_at`.
+    /// Range over the current line (the one the cursor head is on).
     pub fn current_line_range(&self) -> Range<usize> {
-        self.line_range_at(self.cursor.head())
+        line_range_at(&self.lines, self.cursor().head())
     }
 
     /// Replaces the whole word under the cursor with `change` of it and moves
     /// the insertion point past it.
-    fn map_current_word(&mut self, change: impl FnOnce(&str) -> String) {
-        let change_range = self.current_word_range();
-        let changed = change(&self.get_buffer()[change_range.clone()]);
-        self.replace_range(change_range, &changed);
-        self.set_head(self.word_boundary(WordKind::Unicode, WordEdge::End, Direction::Forward));
+    fn map_current_word(&mut self, mut change: impl FnMut(&str) -> String) {
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let change_range = current_word_range_at(buf, cursor.head());
+                let changed = change(&buf[change_range.clone()]);
+                Edit {
+                    range: change_range,
+                    replacement: Cow::Owned(changed),
+                    cursor: PostEditCursor::End,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Uppercases the current word
@@ -564,134 +637,233 @@ impl LineBuffer {
 
     /// Switches the ASCII case of the current char
     pub fn switchcase_char(&mut self) {
-        let insertion_offset = self.insertion_point();
-        let right_index = self.grapheme_right_index();
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let insertion_offset = cursor.caret(buf);
+                let right_index = next_grapheme_boundary(buf, cursor.head());
 
-        if right_index > insertion_offset {
-            let change_range = insertion_offset..right_index;
-            let swapped = self.get_buffer()[change_range.clone()]
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_uppercase() {
-                        c.to_ascii_lowercase()
-                    } else {
-                        c.to_ascii_uppercase()
+                if right_index > insertion_offset {
+                    let change_range = insertion_offset..right_index;
+                    let swapped = buf[change_range.clone()]
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_uppercase() {
+                                c.to_ascii_lowercase()
+                            } else {
+                                c.to_ascii_uppercase()
+                            }
+                        })
+                        .collect::<String>();
+                    Edit {
+                        range: change_range,
+                        replacement: Cow::Owned(swapped),
+                        cursor: PostEditCursor::End,
                     }
-                })
-                .collect::<String>();
-            self.replace_range(change_range, &swapped);
-            self.move_right();
-        }
+                } else {
+                    Edit {
+                        range: insertion_offset..insertion_offset,
+                        replacement: Cow::Borrowed(""),
+                        cursor: PostEditCursor::Start,
+                    }
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Capitalize the character at insertion point (or the first character
     /// following the whitespace at the insertion point) and move the insertion
     /// point right one grapheme.
     pub fn capitalize_char(&mut self) {
-        if self.on_whitespace() {
-            self.set_head(self.word_boundary(WordKind::Unicode, WordEdge::End, Direction::Forward));
-            self.set_head(self.word_boundary(
-                WordKind::Unicode,
-                WordEdge::Start,
-                Direction::Backward,
-            ));
-        }
-        let insertion_offset = self.insertion_point();
-        let right_index = self.grapheme_right_index();
+        self.map_cursors(|buf, cursor| {
+            if on_whitespace_at(buf, cursor.head()) {
+                let end = word::locate_word(
+                    buf,
+                    cursor.head(),
+                    WordKind::Unicode,
+                    WordEdge::End,
+                    Direction::Forward,
+                );
+                let start = word::locate_word(
+                    buf,
+                    end,
+                    WordKind::Unicode,
+                    WordEdge::Start,
+                    Direction::Backward,
+                );
+                move_cursor_head(cursor, start)
+            } else {
+                cursor
+            }
+        });
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let insertion_offset = cursor.caret(buf);
+                let right_index = next_grapheme_boundary(buf, cursor.head());
 
-        if right_index > insertion_offset {
-            let change_range = insertion_offset..right_index;
-            let uppercased = self.get_buffer()[change_range.clone()].to_uppercase();
-            self.replace_range(change_range, &uppercased);
-            self.move_right();
-        }
+                if right_index > insertion_offset {
+                    let change_range = insertion_offset..right_index;
+                    let uppercased = buf[change_range.clone()].to_uppercase();
+                    Edit {
+                        range: change_range,
+                        replacement: Cow::Owned(uppercased),
+                        cursor: PostEditCursor::End,
+                    }
+                } else {
+                    Edit {
+                        range: insertion_offset..insertion_offset,
+                        replacement: Cow::Borrowed(""),
+                        cursor: PostEditCursor::Start,
+                    }
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Deletes on grapheme to the left
     pub fn delete_left_grapheme(&mut self) {
-        let left_index = self.grapheme_left_index();
-        let insertion_offset = self.insertion_point();
-        if left_index < insertion_offset {
-            self.clear_range(left_index..insertion_offset);
-            self.set_head(left_index);
-        }
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let pos = cursor.caret(buf);
+                let left = prev_grapheme_boundary(buf, cursor.head());
+                let range = if left < pos { left..pos } else { pos..pos };
+                Edit {
+                    range,
+                    replacement: Cow::Borrowed(""),
+                    cursor: PostEditCursor::Start,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Deletes one grapheme to the right
     pub fn delete_right_grapheme(&mut self) {
-        let right_index = self.grapheme_right_index();
-        let insertion_offset = self.insertion_point();
-        if right_index > insertion_offset {
-            self.clear_range(insertion_offset..right_index);
-        }
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let pos = cursor.caret(buf);
+                let right = next_grapheme_boundary(buf, cursor.head());
+                let range = if right > pos { pos..right } else { pos..pos };
+                Edit {
+                    range,
+                    replacement: Cow::Borrowed(""),
+                    cursor: PostEditCursor::Start,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Deletes one word to the left
     pub fn delete_word_left(&mut self) {
-        let left_word_index =
-            self.word_boundary(WordKind::Unicode, WordEdge::Start, Direction::Backward);
-        self.clear_range(left_word_index..self.insertion_point());
-        self.set_head(left_word_index);
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let pos = cursor.caret(buf);
+                let left = word::locate_word(
+                    buf,
+                    cursor.head(),
+                    WordKind::Unicode,
+                    WordEdge::Start,
+                    Direction::Backward,
+                );
+                Edit {
+                    range: left.min(pos)..pos,
+                    replacement: Cow::Borrowed(""),
+                    cursor: PostEditCursor::Start,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Deletes one word to the right
     pub fn delete_word_right(&mut self) {
-        let right_word_index =
-            self.word_boundary(WordKind::Unicode, WordEdge::End, Direction::Forward);
-        self.clear_range(self.insertion_point()..right_word_index);
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let pos = cursor.caret(buf);
+                let right = word::locate_word(
+                    buf,
+                    cursor.head(),
+                    WordKind::Unicode,
+                    WordEdge::End,
+                    Direction::Forward,
+                );
+                Edit {
+                    range: pos..right.max(pos),
+                    replacement: Cow::Borrowed(""),
+                    cursor: PostEditCursor::Start,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Swaps current word with word on right
     pub fn swap_words(&mut self) {
-        let word_1_range = self.current_word_range();
-        self.set_head(self.word_boundary(WordKind::Unicode, WordEdge::End, Direction::Forward));
-        let word_2_range = self.current_word_range();
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let word_1_range = current_word_range_at(buf, cursor.head());
+                let after_word_1 = word::locate_word(
+                    buf,
+                    cursor.head(),
+                    WordKind::Unicode,
+                    WordEdge::End,
+                    Direction::Forward,
+                );
+                let word_2_range = current_word_range_at(buf, after_word_1);
 
-        if word_1_range != word_2_range {
-            self.set_head(self.word_boundary(
-                WordKind::Unicode,
-                WordEdge::Start,
-                Direction::Backward,
-            ));
-            let insertion_line = self.get_buffer();
-            let word_1 = insertion_line[word_1_range.clone()].to_string();
-            let word_2 = insertion_line[word_2_range.clone()].to_string();
-            self.replace_range(word_2_range, &word_1);
-            self.replace_range(word_1_range, &word_2);
-        }
+                if word_1_range != word_2_range && word_1_range.end <= word_2_range.start {
+                    let mut swapped = String::with_capacity(word_2_range.end - word_1_range.start);
+                    swapped.push_str(&buf[word_2_range.clone()]);
+                    swapped.push_str(&buf[word_1_range.end..word_2_range.start]);
+                    swapped.push_str(&buf[word_1_range.clone()]);
+                    Edit {
+                        range: word_1_range.start..word_2_range.end,
+                        replacement: Cow::Owned(swapped),
+                        cursor: PostEditCursor::Start,
+                    }
+                } else {
+                    Edit {
+                        range: after_word_1..after_word_1,
+                        replacement: Cow::Borrowed(""),
+                        cursor: PostEditCursor::Start,
+                    }
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Swaps current grapheme with grapheme on right
     pub fn swap_graphemes(&mut self) {
-        let initial_offset = self.insertion_point();
+        self.map_cursors(|buf, cursor| {
+            let initial_offset = cursor.caret(buf);
+            if initial_offset == 0 {
+                move_cursor_head(cursor, next_grapheme_boundary(buf, cursor.head()))
+            } else if initial_offset == buf.len() {
+                move_cursor_head(cursor, prev_grapheme_boundary(buf, cursor.head()))
+            } else {
+                cursor
+            }
+        });
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let updated_offset = cursor.caret(buf);
+                let grapheme_1_start = prev_grapheme_boundary(buf, cursor.head());
+                let grapheme_2_end = next_grapheme_boundary(buf, cursor.head());
 
-        if initial_offset == 0 {
-            self.move_right();
-        } else if initial_offset == self.get_buffer().len() {
-            self.move_left();
-        }
-
-        let updated_offset = self.insertion_point();
-        let grapheme_1_start = self.grapheme_left_index();
-        let grapheme_2_end = self.grapheme_right_index();
-
-        if grapheme_1_start < updated_offset && grapheme_2_end > updated_offset {
-            let grapheme_1 = self.get_buffer()[grapheme_1_start..updated_offset].to_string();
-            let grapheme_2 = self.get_buffer()[updated_offset..grapheme_2_end].to_string();
-            self.replace_range(updated_offset..grapheme_2_end, &grapheme_1);
-            self.replace_range(grapheme_1_start..updated_offset, &grapheme_2);
-            self.set_head(grapheme_2_end);
-        } else {
-            self.set_head(updated_offset);
-        }
-    }
-
-    /// Visual column of the caret — graphemes from its line start to the caret.
-    fn caret_column(&self) -> (Range<usize>, usize) {
-        let caret = self.insertion_point();
-        let line = self.line_range_at(caret);
-        let col = self.lines[line.start..caret].graphemes(true).count();
-        (line, col)
+                if grapheme_1_start < updated_offset && grapheme_2_end > updated_offset {
+                    let mut swapped = String::with_capacity(grapheme_2_end - grapheme_1_start);
+                    swapped.push_str(&buf[updated_offset..grapheme_2_end]);
+                    swapped.push_str(&buf[grapheme_1_start..updated_offset]);
+                    Edit {
+                        range: grapheme_1_start..grapheme_2_end,
+                        replacement: Cow::Owned(swapped),
+                        cursor: PostEditCursor::End,
+                    }
+                } else {
+                    Edit {
+                        range: updated_offset..updated_offset,
+                        replacement: Cow::Borrowed(""),
+                        cursor: PostEditCursor::Start,
+                    }
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Byte offset one line up at the caret's column, or `None` on the first
@@ -699,151 +871,169 @@ impl LineBuffer {
     /// column is measured from the caret and the previous line is found by
     /// arithmetic — no cursor mutation, and no head-vs-caret straddle to panic on.
     pub(crate) fn line_up_target(&self) -> Option<usize> {
-        if self.is_cursor_at_first_line() {
-            return None;
-        }
-        let (cur, col) = self.caret_column();
-        // The previous line is the one ending at this line's start; step back
-        // over the `\n` (or `\r\n`) to land in it.
-        let prev = self.line_range_at(prev_grapheme_boundary(&self.lines, cur.start));
-        let line = &self.lines[prev.clone()];
-        // Clamp to the line's last grapheme when it is shorter than the column.
-        Some(
-            line.grapheme_indices(true)
-                .take(col + 1)
-                .last()
-                .map_or(prev.start, |(i, _)| i + prev.start),
-        )
+        line_up_target_at(&self.lines, self.insertion_point())
     }
 
     /// Byte offset one line down at the caret's column, or `None` on the last
     /// line. See [`line_up_target`](Self::line_up_target).
     pub(crate) fn line_down_target(&self) -> Option<usize> {
-        if self.is_cursor_at_last_line() {
-            return None;
-        }
-        let (cur, col) = self.caret_column();
-        // The current line's exclusive range already starts the next line.
-        let next = self.line_range_at(cur.end);
-        let line = &self.lines[next.clone()];
-        // A short last line (no trailing `\n`) falls back to its content end.
-        Some(line.grapheme_indices(true).nth(col).map_or_else(
-            || line::end_of_line(&self.lines, next.start),
-            |(i, _)| i + next.start,
-        ))
+        line_down_target_at(&self.lines, self.insertion_point())
     }
 
     /// Moves one line up, preserving the caret's column.
     pub fn move_line_up(&mut self) {
-        if let Some(target) = self.line_up_target() {
-            self.set_head(target);
-        }
+        self.map_cursors(|buf, c| match line_up_target_at(buf, c.caret(buf)) {
+            Some(target) => move_cursor_head(c, target),
+            None => c,
+        });
     }
 
     /// Moves one line down, preserving the caret's column.
     pub fn move_line_down(&mut self) {
-        if let Some(target) = self.line_down_target() {
-            self.set_head(target);
-        }
+        self.map_cursors(|buf, c| match line_down_target_at(buf, c.caret(buf)) {
+            Some(target) => move_cursor_head(c, target),
+            None => c,
+        });
     }
 
     /// Checks to see if the cursor is on the first line of the buffer
     pub fn is_cursor_at_first_line(&self) -> bool {
-        !self.get_buffer()[0..self.insertion_point()].contains('\n')
+        is_at_first_line(&self.lines, self.insertion_point())
     }
 
     /// Checks to see if the cursor is on the last line of the buffer
     pub fn is_cursor_at_last_line(&self) -> bool {
-        !self.get_buffer()[self.insertion_point()..].contains('\n')
+        is_at_last_line(&self.lines, self.insertion_point())
     }
 
     /// Finds index for the first occurrence of a char to the right of offset
     pub fn find_char_right(&self, c: char, current_line: bool) -> Option<usize> {
-        // Skip current grapheme
-        let char_offset = self.grapheme_right_index();
-        let range = if current_line {
-            char_offset..self.current_line_range().end
-        } else {
-            char_offset..self.lines.len()
-        };
-        self.lines[range].find(c).map(|index| index + char_offset)
+        find_char_right_at(&self.lines, self.cursor().head(), c, current_line)
     }
 
     /// Finds index for the first occurrence of a char to the left of offset
     pub fn find_char_left(&self, c: char, current_line: bool) -> Option<usize> {
-        let range = if current_line {
-            self.current_line_range().start..self.insertion_point()
-        } else {
-            0..self.insertion_point()
-        };
-        self.lines[range.clone()].rfind(c).map(|i| i + range.start)
+        find_char_left_at(&self.lines, self.cursor(), c, current_line)
     }
 
     /// Moves the insertion point until the next char to the right
     pub fn move_right_until(&mut self, c: char, current_line: bool) -> usize {
-        if let Some(index) = self.find_char_right(c, current_line) {
-            self.set_head(index);
-        }
+        self.map_cursors(|buf, cursor| {
+            match find_char_right_at(buf, cursor.head(), c, current_line) {
+                Some(index) => move_cursor_head(cursor, index),
+                None => cursor,
+            }
+        });
 
-        self.cursor.head()
+        self.cursor().head()
     }
 
     /// Moves the insertion point before the next char to the right
     pub fn move_right_before(&mut self, c: char, current_line: bool) -> usize {
-        if let Some(index) = self.find_char_right(c, current_line) {
-            self.set_head(index);
-            self.set_head(self.grapheme_left_index());
-        }
+        self.map_cursors(|buf, cursor| {
+            match find_char_right_at(buf, cursor.head(), c, current_line) {
+                Some(index) => move_cursor_head(cursor, prev_grapheme_boundary(buf, index)),
+                None => cursor,
+            }
+        });
 
-        self.cursor.head()
+        self.cursor().head()
     }
 
     /// Moves the insertion point until the next char to the left of offset
     pub fn move_left_until(&mut self, c: char, current_line: bool) -> usize {
-        if let Some(index) = self.find_char_left(c, current_line) {
-            self.set_head(index);
-        }
+        self.map_cursors(
+            |buf, cursor| match find_char_left_at(buf, cursor, c, current_line) {
+                Some(index) => move_cursor_head(cursor, index),
+                None => cursor,
+            },
+        );
 
-        self.cursor.head()
+        self.cursor().head()
     }
 
     /// Moves the insertion point before the next char to the left of offset
     pub fn move_left_before(&mut self, c: char, current_line: bool) -> usize {
-        if let Some(index) = self.find_char_left(c, current_line) {
-            self.set_head(index + c.len_utf8());
-        }
+        self.map_cursors(
+            |buf, cursor| match find_char_left_at(buf, cursor, c, current_line) {
+                Some(index) => move_cursor_head(cursor, index + c.len_utf8()),
+                None => cursor,
+            },
+        );
 
-        self.cursor.head()
+        self.cursor().head()
     }
 
     /// Deletes until first character to the right of offset
     pub fn delete_right_until_char(&mut self, c: char, current_line: bool) {
-        if let Some(index) = self.find_char_right(c, current_line) {
-            self.clear_range(self.insertion_point()..index + c.len_utf8());
-        }
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let pos = cursor.caret(buf);
+                let range = match find_char_right_at(buf, cursor.head(), c, current_line) {
+                    Some(index) => pos..(index + c.len_utf8()),
+                    None => pos..pos,
+                };
+                Edit {
+                    range,
+                    replacement: Cow::Borrowed(""),
+                    cursor: PostEditCursor::Start,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Deletes before first character to the right of offset
     pub fn delete_right_before_char(&mut self, c: char, current_line: bool) {
-        if let Some(index) = self.find_char_right(c, current_line) {
-            self.clear_range(self.insertion_point()..index);
-        }
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let pos = cursor.caret(buf);
+                let range = match find_char_right_at(buf, cursor.head(), c, current_line) {
+                    Some(index) => pos..index,
+                    None => pos..pos,
+                };
+                Edit {
+                    range,
+                    replacement: Cow::Borrowed(""),
+                    cursor: PostEditCursor::Start,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Deletes until first character to the left of offset
     pub fn delete_left_until_char(&mut self, c: char, current_line: bool) {
-        if let Some(index) = self.find_char_left(c, current_line) {
-            self.clear_range(index..self.insertion_point());
-            self.set_head(index);
-        }
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let pos = cursor.caret(buf);
+                let range = match find_char_left_at(buf, cursor, c, current_line) {
+                    Some(index) => index..pos,
+                    None => pos..pos,
+                };
+                Edit {
+                    range,
+                    replacement: Cow::Borrowed(""),
+                    cursor: PostEditCursor::Start,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Deletes before first character to the left of offset
     pub fn delete_left_before_char(&mut self, c: char, current_line: bool) {
-        if let Some(index) = self.find_char_left(c, current_line) {
-            self.clear_range(index + c.len_utf8()..self.insertion_point());
-            self.set_head(index + c.len_utf8());
-        }
+        self.cursors
+            .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
+                let pos = cursor.caret(buf);
+                let range = match find_char_left_at(buf, cursor, c, current_line) {
+                    Some(index) => (index + c.len_utf8())..pos,
+                    None => pos..pos,
+                };
+                Edit {
+                    range,
+                    replacement: Cow::Borrowed(""),
+                    cursor: PostEditCursor::Start,
+                }
+            })
+            .expect("cursors in LineBuffer are sorted and on char boundaries");
     }
 
     /// Returns `Some(Range<usize>)` for the range inside the surrounding
@@ -870,7 +1060,7 @@ impl LineBuffer {
         };
 
         // First try to find pair from current cursor position
-        find_range_between_pair_at_position(self.cursor.head()).or_else(|| {
+        find_range_between_pair_at_position(self.cursor().head()).or_else(|| {
             // Second try, if cursor is positioned just before an opening character,
             // treat it as being "inside" that pair and try from the next position
             self.grapheme_right()
@@ -900,7 +1090,7 @@ impl LineBuffer {
 
         // Find the next opening character, including the current position
         let open_pair_index = if self.grapheme_right().starts_with(open_char) {
-            self.cursor.head()
+            self.cursor().head()
         } else {
             self.find_char_right(open_char, only_search_current_line)?
         };
@@ -1083,6 +1273,128 @@ impl LineBuffer {
             .find(|(_, char)| !char.is_whitespace())
             .map_or(0, |(i, char)| i + char.len_utf8())
     }
+}
+
+/// Move a cursor's head to `head`, keeping a point cursor as a point and
+/// preserving the anchor on an active selection.
+fn move_cursor_head(cursor: Cursor, head: usize) -> Cursor {
+    if cursor.is_empty() {
+        Cursor::point(head)
+    } else {
+        cursor.move_head(head)
+    }
+}
+
+/// Byte offset of the first non-whitespace character on the line containing `pos`.
+fn line_non_blank_start_at(buf: &str, pos: usize) -> usize {
+    let line_start = line::start_of_line(buf, pos);
+    buf[line_start..]
+        .find(|c: char| !c.is_whitespace() || c == '\n')
+        .map_or(buf.len(), |offset| line_start + offset)
+}
+
+/// Range over the line containing byte `pos`.
+///
+/// Starts on the first character after the previous line feed and is an
+/// exclusive range extending beyond the carriage return and line feed
+/// characters terminating the line.
+fn line_range_at(buf: &str, pos: usize) -> Range<usize> {
+    let start = buf[..pos].rfind('\n').map_or(0, |offset| offset + 1);
+    let end = buf[pos..]
+        .find('\n')
+        .map_or_else(|| buf.len(), |i| i + pos + 1);
+    start..end
+}
+
+fn on_whitespace_at(buf: &str, pos: usize) -> bool {
+    buf[pos..]
+        .chars()
+        .next()
+        .map(char::is_whitespace)
+        .unwrap_or(false)
+}
+
+fn current_word_range_at(buf: &str, pos: usize) -> Range<usize> {
+    let right_index = word::locate_word(
+        buf,
+        pos,
+        WordKind::Unicode,
+        WordEdge::End,
+        Direction::Forward,
+    );
+    let left_index = buf[..right_index]
+        .split_word_bound_indices()
+        .rfind(|(_, word)| !is_whitespace_str(word))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    left_index..right_index
+}
+
+fn caret_column_at(buf: &str, caret: usize) -> (Range<usize>, usize) {
+    let line = line_range_at(buf, caret);
+    let col = buf[line.start..caret].graphemes(true).count();
+    (line, col)
+}
+
+fn is_at_first_line(buf: &str, caret: usize) -> bool {
+    !buf[0..caret].contains('\n')
+}
+
+fn is_at_last_line(buf: &str, caret: usize) -> bool {
+    !buf[caret..].contains('\n')
+}
+
+fn line_up_target_at(buf: &str, caret: usize) -> Option<usize> {
+    if is_at_first_line(buf, caret) {
+        return None;
+    }
+    let (cur, col) = caret_column_at(buf, caret);
+    // The previous line is the one ending at this line's start; step back
+    // over the `\n` (or `\r\n`) to land in it.
+    let prev = line_range_at(buf, prev_grapheme_boundary(buf, cur.start));
+    let line = &buf[prev.clone()];
+    // Clamp to the line's last grapheme when it is shorter than the column.
+    Some(
+        line.grapheme_indices(true)
+            .take(col + 1)
+            .last()
+            .map_or(prev.start, |(i, _)| i + prev.start),
+    )
+}
+
+fn line_down_target_at(buf: &str, caret: usize) -> Option<usize> {
+    if is_at_last_line(buf, caret) {
+        return None;
+    }
+    let (cur, col) = caret_column_at(buf, caret);
+    // The current line's exclusive range already starts the next line.
+    let next = line_range_at(buf, cur.end);
+    let line = &buf[next.clone()];
+    // A short last line (no trailing `\n`) falls back to its content end.
+    Some(line.grapheme_indices(true).nth(col).map_or_else(
+        || line::end_of_line(buf, next.start),
+        |(i, _)| i + next.start,
+    ))
+}
+
+fn find_char_right_at(buf: &str, head: usize, c: char, current_line: bool) -> Option<usize> {
+    let char_offset = next_grapheme_boundary(buf, head);
+    let range = if current_line {
+        char_offset..line_range_at(buf, head).end
+    } else {
+        char_offset..buf.len()
+    };
+    buf[range].find(c).map(|index| index + char_offset)
+}
+
+fn find_char_left_at(buf: &str, cursor: Cursor, c: char, current_line: bool) -> Option<usize> {
+    let caret = cursor.caret(buf);
+    let range = if current_line {
+        line_range_at(buf, cursor.head()).start..caret
+    } else {
+        0..caret
+    };
+    buf[range.clone()].rfind(c).map(|i| i + range.start)
 }
 
 /// Match any sequence of characters that are considered a word boundary
@@ -2259,5 +2571,196 @@ mod test {
         assert_eq!(line_buffer.get_buffer(), expected_buffer);
         assert_eq!(line_buffer.cursor(), Cursor::point(expected_position));
         line_buffer.assert_valid();
+    }
+
+    #[cfg(feature = "multicursor")]
+    mod multicursor_tests {
+        use super::*;
+        use crate::core_editor::cursor_set::MultiCursor;
+        use pretty_assertions::assert_eq;
+
+        fn points(positions: &[usize]) -> Vec<Cursor> {
+            positions.iter().copied().map(Cursor::point).collect()
+        }
+
+        fn multi_buffer(
+            content: &str,
+            cursors: Vec<Cursor>,
+            primary: usize,
+        ) -> LineBuffer<MultiCursor> {
+            let mut lb = LineBuffer::from(content);
+            *lb.cursors_mut() = MultiCursor::new(cursors, primary).unwrap();
+            lb.assert_valid();
+            lb
+        }
+
+        fn assert_cursors(
+            lb: &LineBuffer<MultiCursor>,
+            expected_cursors: &[Cursor],
+            expected_primary: usize,
+        ) {
+            assert_eq!(lb.cursors().cursors(), expected_cursors);
+            assert_eq!(lb.cursors().primary_index(), expected_primary);
+            lb.assert_valid();
+        }
+
+        fn assert_state(
+            lb: &LineBuffer<MultiCursor>,
+            expected_buffer: &str,
+            expected_cursors: &[Cursor],
+            expected_primary: usize,
+        ) {
+            assert_eq!(lb.get_buffer(), expected_buffer);
+            assert_cursors(lb, expected_cursors, expected_primary);
+        }
+
+        #[test]
+        fn multi_cursor_horizontal_and_line_movement() {
+            let mut lb = multi_buffer("  foo\n  bar\n  baz", points(&[3, 9, 15]), 1);
+
+            lb.move_right();
+            assert_cursors(&lb, &points(&[4, 10, 16]), 1);
+
+            lb.move_left();
+            assert_cursors(&lb, &points(&[3, 9, 15]), 1);
+
+            lb.move_to_line_non_blank_start();
+            assert_cursors(&lb, &points(&[2, 8, 14]), 1);
+
+            lb.move_to_line_start();
+            assert_cursors(&lb, &points(&[0, 6, 12]), 1);
+
+            lb.move_to_line_end();
+            assert_cursors(&lb, &points(&[5, 11, 17]), 1);
+
+            // Jumping all cursors to start collapses them into one.
+            lb.move_to_start();
+            assert_cursors(&lb, &points(&[0]), 0);
+        }
+
+        #[test]
+        fn multi_cursor_vertical_movement_collides_and_merges() {
+            // Line 0: "abcd\n" (0..5), Line 1: "efgh\n" (5..10), Line 2: "ijkl" (10..14)
+            let mut lb = multi_buffer("abcd\nefgh\nijkl", points(&[1, 6, 12]), 2);
+
+            // Cursor 0 stays at 1; cursor 1 moves up to 1 and merges; primary (col 2) moves to 7.
+            lb.move_line_up();
+            assert_cursors(&lb, &points(&[1, 7]), 1);
+
+            // Cursor 0 -> line 1 col 1 (6), cursor 1 -> line 2 col 2 (12).
+            lb.move_line_down();
+            assert_cursors(&lb, &points(&[6, 12]), 1);
+        }
+
+        #[test]
+        fn multi_cursor_char_search_movement() {
+            let mut lb = multi_buffer("axb\ncxd", points(&[0, 4]), 0);
+
+            assert_eq!(lb.move_right_until('x', true), 1);
+            assert_cursors(&lb, &points(&[1, 5]), 0);
+
+            lb.move_to_line_end();
+            assert_eq!(lb.move_left_until('x', true), 1);
+            assert_cursors(&lb, &points(&[1, 5]), 0);
+
+            lb.move_to_line_start();
+            assert_eq!(lb.move_right_before('b', true), 1);
+            // Second line has no 'b', so cursor 1 stays at 4.
+            assert_cursors(&lb, &points(&[1, 4]), 0);
+        }
+
+        #[test]
+        fn multi_cursor_insert_char_str_newline_and_utf8() {
+            let mut lb = multi_buffer("foo bar baz", points(&[0, 4, 8]), 1);
+
+            lb.insert_char('é');
+            assert_state(&lb, "éfoo ébar ébaz", &points(&[2, 8, 14]), 1);
+
+            lb.insert_str("->");
+            assert_state(&lb, "é->foo é->bar é->baz", &points(&[4, 12, 20]), 1);
+
+            lb.insert_newline();
+            assert_state(&lb, "é->\nfoo é->\nbar é->\nbaz", &points(&[5, 14, 23]), 1);
+            assert_eq!(lb.num_lines(), 4);
+        }
+
+        #[test]
+        fn multi_cursor_deletions_and_selection_delete() {
+            let mut lb = multi_buffer(
+                "foo bar baz",
+                vec![Cursor::new(0, 3), Cursor::new(4, 7), Cursor::point(11)],
+                1,
+            );
+            lb.delete_selection();
+            assert_state(&lb, "  baz", &points(&[0, 1, 5]), 1);
+
+            // Overlapping word-right deletions coalesce and merge cursors.
+            let mut lb2 = multi_buffer("hello world", points(&[1, 3, 7]), 2);
+            lb2.delete_word_right();
+            assert_state(&lb2, "h w", &points(&[1, 3]), 1);
+
+            // Multi-line clear_to_line_end with two cursors on line 0 and one on line 1.
+            let mut lb3 = multi_buffer("abcdef\nghijkl", points(&[2, 4, 9]), 2);
+            lb3.clear_to_line_end();
+            assert_state(&lb3, "ab\ngh", &points(&[2, 5]), 1);
+        }
+
+        #[test]
+        fn multi_cursor_grapheme_and_char_deletions_and_clear_range_safe() {
+            let mut lb = multi_buffer("a-b c-d", points(&[1, 5]), 0);
+            lb.delete_right_grapheme();
+            assert_state(&lb, "ab cd", &points(&[1, 4]), 0);
+
+            lb.delete_left_grapheme();
+            assert_state(&lb, "b d", &points(&[0, 2]), 0);
+
+            let mut lb2 = multi_buffer("foo:bar\nbaz:qux", points(&[0, 8]), 1);
+            lb2.delete_right_until_char(':', true);
+            assert_state(&lb2, "bar\nqux", &points(&[0, 4]), 1);
+
+            // clear_range_safe adjusts all cursors and merges those inside the removed span.
+            let mut lb3 = multi_buffer("0123456789", points(&[1, 3, 5, 8]), 3);
+            lb3.clear_range_safe(2..6);
+            assert_state(&lb3, "016789", &points(&[1, 2, 4]), 2);
+        }
+
+        #[test]
+        fn multi_cursor_word_and_char_transforms_and_swaps() {
+            // Distinct words + two cursors inside the same word ("foo").
+            let mut lb = multi_buffer("foo bar baz", points(&[0, 2, 9]), 2);
+            lb.uppercase_word();
+            assert_state(&lb, "FOO bar BAZ", &points(&[3, 11]), 1);
+
+            let mut lb2 = multi_buffer("aB cD", points(&[0, 1, 3]), 0);
+            lb2.switchcase_char();
+            assert_state(&lb2, "Ab CD", &points(&[1, 2, 4]), 0);
+
+            let mut lb3 = multi_buffer("one two\nthree four", points(&[0, 8]), 1);
+            lb3.swap_words();
+            assert_state(&lb3, "two one\nfour three", &points(&[0, 8]), 1);
+
+            let mut lb4 = multi_buffer("abcd", points(&[1, 3]), 0);
+            lb4.swap_graphemes();
+            assert_state(&lb4, "badc", &points(&[2, 4]), 0);
+        }
+
+        #[test]
+        fn clear_set_buffer_and_is_valid_across_all_cursors() {
+            let mut lb = multi_buffer("café bar", points(&[0, 6]), 1);
+            assert!(lb.is_valid());
+
+            // Secondary cursor on an invalid UTF-8 byte boundary (byte 4 is inside 'é').
+            *lb.cursors_mut() = MultiCursor::new(points(&[0, 4]), 0).unwrap();
+            assert!(!lb.is_valid());
+
+            lb.set_buffer("hello".to_string());
+            assert_state(&lb, "hello", &points(&[5]), 0);
+
+            lb.cursors_mut().insert_or_merge(Cursor::point(1));
+            assert_eq!(lb.cursors().len(), 2);
+
+            lb.clear();
+            assert_state(&lb, "", &points(&[0]), 0);
+        }
     }
 }
