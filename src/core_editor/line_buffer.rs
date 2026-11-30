@@ -3,7 +3,9 @@ use {
         core_editor::{
             cursor::Cursor,
             cursor_set::{ActiveCursors, CursorSet},
-            graphemes::{next_grapheme_boundary, prev_grapheme_boundary},
+            graphemes::{
+                ensure_grapheme_boundary_next, next_grapheme_boundary, prev_grapheme_boundary,
+            },
             line,
             transaction::{Edit, OverlapPolicy, PostEditCursor},
             word,
@@ -420,7 +422,7 @@ impl LineBuffer {
         self.map_cursors(|buf, c| move_cursor_head(c, prev_grapheme_boundary(buf, c.head())));
     }
 
-    ///Insert a single character at the insertion point and move right
+    /// Insert a single character at the insertion point and move right
     pub fn insert_char(&mut self, c: char) {
         let mut encoded = [0u8; 4];
         let s: &str = c.encode_utf8(&mut encoded);
@@ -434,6 +436,11 @@ impl LineBuffer {
                 }
             })
             .expect("cursors in LineBuffer are sorted, disjoint, and on char boundaries");
+        // Snap past any grapheme cluster formed with the following code point
+        // (e.g., inserting `\r` before `\n` or a base char before a combining mark).
+        self.map_cursors(|buf, cursor| {
+            Cursor::point(ensure_grapheme_boundary_next(buf, cursor.head()))
+        });
     }
 
     /// Insert `&str` at the cursor position in the current line.
@@ -2569,6 +2576,23 @@ mod test {
         line_buffer.assert_valid();
     }
 
+    #[rstest]
+    #[case::cr_before_lf("\n", '\r', "\r\n", 2)]
+    #[case::base_before_combining_mark("\u{0301}", 'e', "e\u{0301}", 3)]
+    fn insert_char_snaps_to_grapheme_boundary(
+        #[case] initial: &str,
+        #[case] ch: char,
+        #[case] expected_buffer: &str,
+        #[case] expected_pos: usize,
+    ) {
+        let mut lb = buffer_with(initial);
+        lb.set_insertion_point(0);
+        lb.insert_char(ch);
+        assert_eq!(lb.get_buffer(), expected_buffer);
+        assert_eq!(lb.insertion_point(), expected_pos);
+        lb.assert_valid();
+    }
+
     #[cfg(feature = "multicursor")]
     mod multicursor_tests {
         use super::*;
@@ -2749,6 +2773,21 @@ mod test {
 
             lb.clear();
             assert_state(&lb, "", &points(&[0]), 0);
+        }
+
+        #[test]
+        fn multi_cursor_insert_char_snaps_to_grapheme_boundary() {
+            // Inserting `\r` before two `\n`s produces `\r\n` clusters and snaps
+            // each cursor past its cluster.
+            let mut lb = multi_buffer("\na\n", points(&[0, 2]), 1);
+            lb.insert_char('\r');
+            assert_state(&lb, "\r\na\r\n", &points(&[2, 5]), 1);
+
+            // Inserting 'e' before two combining acute accents snaps each cursor
+            // past the full `e\u{0301}` (3-byte) grapheme cluster.
+            let mut lb2 = multi_buffer("\u{0301}\n\u{0301}", points(&[0, 3]), 0);
+            lb2.insert_char('e');
+            assert_state(&lb2, "e\u{0301}\ne\u{0301}", &points(&[3, 7]), 0);
         }
     }
 }
