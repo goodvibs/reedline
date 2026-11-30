@@ -100,6 +100,7 @@ fn merge_cursors(overlapping: &[Cursor], new: Cursor) -> Cursor {
     to_be_added
 }
 
+#[allow(dead_code)]
 fn remap_primary_after_splice(primary: usize, range: Range<usize>) -> usize {
     if primary >= range.end {
         primary + 1 - range.len()
@@ -155,8 +156,8 @@ fn normalize_and_merge(mut tagged: Vec<(Cursor, bool)>) -> (Vec<Cursor>, usize) 
     (result, primary_index)
 }
 
+#[allow(dead_code)]
 impl MultiCursor {
-    #[allow(dead_code)]
     pub fn new(cursors: Vec<Cursor>, primary_index: usize) -> Result<Self, MultiCursorError> {
         if cursors.is_empty() {
             return Err(MultiCursorError::Empty);
@@ -178,7 +179,6 @@ impl MultiCursor {
         Ok(mc)
     }
 
-    #[allow(dead_code)]
     pub fn set_primary_index(&mut self, index: usize) -> Result<(), MultiCursorError> {
         if index >= self.cursors.len() {
             return Err(MultiCursorError::PrimaryOutOfBounds {
@@ -191,13 +191,11 @@ impl MultiCursor {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn cycle_primary_forward(&mut self) {
         self.primary_index = (self.primary_index + 1) % self.cursors.len();
         self.debug_assert_invariants();
     }
 
-    #[allow(dead_code)]
     pub fn cycle_primary_backward(&mut self) {
         self.primary_index = self
             .primary_index
@@ -274,8 +272,11 @@ impl CursorSet for MultiCursor {
         if self.cursors.len() == 1 {
             self.cursors[0] = cursor;
         } else {
-            let _ = self.remove(self.primary_index);
-            self.primary_index = self.insert_or_merge(cursor);
+            self.cursors.remove(self.primary_index);
+            let range = merge_range(&self.cursors, cursor);
+            let merged = merge_cursors(&self.cursors[range.clone()], cursor);
+            self.cursors.splice(range.clone(), [merged]);
+            self.primary_index = range.start;
         }
         self.debug_assert_invariants();
     }

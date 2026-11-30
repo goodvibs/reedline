@@ -3,6 +3,7 @@ use std::fmt;
 use std::ops::Range;
 
 use super::cursor::Cursor;
+#[cfg(feature = "multicursor")]
 use super::cursor_set::CursorSet;
 
 /// Where a cursor should be placed relative to its edit's post-replacement span.
@@ -40,9 +41,44 @@ pub struct Edit<'a> {
     pub cursor: PostEditCursor,
 }
 
+#[allow(dead_code)]
+impl<'a> Edit<'a> {
+    pub fn insert(pos: usize, text: impl Into<Cow<'a, str>>) -> Self {
+        Self {
+            range: pos..pos,
+            replacement: text.into(),
+            cursor: PostEditCursor::End,
+        }
+    }
+
+    pub fn delete(range: Range<usize>) -> Self {
+        Self {
+            range,
+            replacement: Cow::Borrowed(""),
+            cursor: PostEditCursor::Start,
+        }
+    }
+
+    pub fn replace(
+        range: Range<usize>,
+        text: impl Into<Cow<'a, str>>,
+        cursor: PostEditCursor,
+    ) -> Self {
+        Self {
+            range,
+            replacement: text.into(),
+            cursor,
+        }
+    }
+
+    pub fn noop(pos: usize) -> Self {
+        Self::delete(pos..pos)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionError {
-    #[allow(dead_code)]
+    #[cfg(feature = "multicursor")]
     CursorCountMismatch {
         expected: usize,
         actual: usize,
@@ -57,13 +93,13 @@ pub enum TransactionError {
         index: usize,
         offset: usize,
     },
-    #[allow(dead_code)]
+    #[cfg(feature = "multicursor")]
     Unsorted {
         index: usize,
         prev_start: usize,
         next_start: usize,
     },
-    #[allow(dead_code)]
+    #[cfg(feature = "multicursor")]
     Overlapping {
         index: usize,
         prev_end: usize,
@@ -74,6 +110,7 @@ pub enum TransactionError {
 impl fmt::Display for TransactionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "multicursor")]
             Self::CursorCountMismatch { expected, actual } => {
                 write!(f, "expected {expected} edits for cursors, got {actual}")
             }
@@ -92,6 +129,7 @@ impl fmt::Display for TransactionError {
                     "edit {index} offset {offset} is not a UTF-8 char boundary"
                 )
             }
+            #[cfg(feature = "multicursor")]
             Self::Unsorted {
                 index,
                 prev_start,
@@ -100,6 +138,7 @@ impl fmt::Display for TransactionError {
                 f,
                 "edit {index} starts at {next_start} before previous edit start {prev_start}"
             ),
+            #[cfg(feature = "multicursor")]
             Self::Overlapping {
                 index,
                 prev_end,
@@ -137,8 +176,12 @@ fn validate_edit(buf: &str, index: usize, edit: &Edit<'_>) -> Result<(), Transac
     Ok(())
 }
 
-#[allow(dead_code)]
-fn validate_disjoint_edits(buf: &str, edits: &[Edit<'_>]) -> Result<(), TransactionError> {
+#[cfg(feature = "multicursor")]
+fn validate_edits(
+    buf: &str,
+    edits: &[Edit<'_>],
+    policy: OverlapPolicy,
+) -> Result<(), TransactionError> {
     let mut prev_start = 0;
     let mut prev_end = 0;
     for (index, edit) in edits.iter().enumerate() {
@@ -151,7 +194,7 @@ fn validate_disjoint_edits(buf: &str, edits: &[Edit<'_>]) -> Result<(), Transact
                     next_start: edit.range.start,
                 });
             }
-            if edit.range.start < prev_end {
+            if policy == OverlapPolicy::Reject && edit.range.start < prev_end {
                 return Err(TransactionError::Overlapping {
                     index,
                     prev_end,
@@ -165,30 +208,13 @@ fn validate_disjoint_edits(buf: &str, edits: &[Edit<'_>]) -> Result<(), Transact
     Ok(())
 }
 
-#[allow(dead_code)]
-fn validate_sorted_edits(buf: &str, edits: &[Edit<'_>]) -> Result<(), TransactionError> {
-    let mut prev_start = 0;
-    for (index, edit) in edits.iter().enumerate() {
-        validate_edit(buf, index, edit)?;
-        if index > 0 && edit.range.start < prev_start {
-            return Err(TransactionError::Unsorted {
-                index,
-                prev_start,
-                next_start: edit.range.start,
-            });
-        }
-        prev_start = edit.range.start;
-    }
-    Ok(())
-}
-
 /// Merge overlapping sorted edits into a disjoint list and return a mapping
 /// from each original edit index to its index in the coalesced list.
 ///
 /// Overlapping pure deletions (`replacement.is_empty()`) merge into their union
 /// range. Otherwise the earlier edit is kept and the overlapping edit maps to
 /// it.
-#[allow(dead_code)]
+#[cfg(feature = "multicursor")]
 fn coalesce_edits<'a>(edits: &[Edit<'a>]) -> (Vec<Edit<'a>>, Vec<usize>) {
     let mut coalesced: Vec<Edit<'a>> = Vec::with_capacity(edits.len());
     let mut edit_to_coalesced: Vec<usize> = Vec::with_capacity(edits.len());
@@ -212,7 +238,7 @@ fn coalesce_edits<'a>(edits: &[Edit<'a>]) -> (Vec<Edit<'a>>, Vec<usize>) {
 
 /// Apply validated, sorted, non-overlapping edits to `buf`, returning the new
 /// buffer string and the resolved post-edit [`Cursor`] for each edit.
-#[allow(dead_code)]
+#[cfg(feature = "multicursor")]
 fn apply_disjoint_edits(buf: &str, edits: &[Edit<'_>]) -> (String, Vec<Cursor>) {
     let removed: usize = edits.iter().map(|e| e.range.len()).sum();
     let added: usize = edits.iter().map(|e| e.replacement.len()).sum();
@@ -245,16 +271,16 @@ pub fn apply_single_edit(buf: &mut String, edit: &Edit<'_>) -> Result<Cursor, Tr
     Ok(edit.cursor.resolve(new_start..new_end))
 }
 
-/// How [`apply_edits`] handles overlapping edit ranges.
+/// How multi-cursor edits handle overlapping edit ranges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlapPolicy {
     /// Reject any overlapping edits (`prev.range.end > next.range.start`) with
-    /// [`TransactionError::Overlapping`]. Touching ranges are allowed.
+    /// `TransactionError::Overlapping`. Touching ranges are allowed.
     Reject,
     /// Coalesce overlapping sorted edits (`prev.range.start <= next.range.start`):
     /// overlapping pure deletions (`replacement.is_empty()`) merge into their union
     /// range; otherwise the earlier edit is kept and overlapping cursors bind to
-    /// its post-edit cursor so [`CursorSet::map_all`] merges them cleanly.
+    /// its post-edit cursor so `CursorSet::map_all` merges them cleanly.
     Coalesce,
 }
 
@@ -266,7 +292,7 @@ pub enum OverlapPolicy {
 /// After the buffer is updated, each cursor is repositioned according to its
 /// edit's [`PostEditCursor`] policy and normalized through [`CursorSet::map_all`]
 /// so any newly touching or overlapping cursors merge automatically.
-#[allow(dead_code)]
+#[cfg(feature = "multicursor")]
 pub fn apply_edits<C: CursorSet>(
     buf: &mut String,
     cursors: &mut C,
@@ -288,13 +314,10 @@ pub fn apply_edits<C: CursorSet>(
         return Ok(());
     }
 
+    validate_edits(buf, edits, policy)?;
     let (out, resolved) = match policy {
-        OverlapPolicy::Reject => {
-            validate_disjoint_edits(buf, edits)?;
-            apply_disjoint_edits(buf, edits)
-        }
+        OverlapPolicy::Reject => apply_disjoint_edits(buf, edits),
         OverlapPolicy::Coalesce => {
-            validate_sorted_edits(buf, edits)?;
             let (coalesced, edit_to_coalesced) = coalesce_edits(edits);
             let (out, resolved_coalesced) = apply_disjoint_edits(buf, &coalesced);
             let resolved = edit_to_coalesced
@@ -316,14 +339,9 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::core_editor::cursor_set::SingleCursor;
 
     fn edit(range: Range<usize>, replacement: &str, cursor: PostEditCursor) -> Edit<'_> {
-        Edit {
-            range,
-            replacement: Cow::Borrowed(replacement),
-            cursor,
-        }
+        Edit::replace(range, replacement, cursor)
     }
 
     #[rstest]
@@ -377,235 +395,15 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::empty("abcdef", vec![], Ok(()))]
-    #[case::single("abcdef", vec![1..3], Ok(()))]
-    #[case::disjoint("abcdef", vec![0..2, 4..6], Ok(()))]
-    #[case::touching_and_zero_width("abcdef", vec![0..2, 2..4, 4..4], Ok(()))]
-    #[case::overlapping(
-        "abcdef",
-        vec![0..3, 2..5],
-        Err(TransactionError::Overlapping { index: 1, prev_end: 3, next_start: 2 }),
-    )]
-    #[case::unsorted(
-        "abcdef",
-        vec![4..6, 0..2],
-        Err(TransactionError::Unsorted { index: 1, prev_start: 4, next_start: 0 }),
-    )]
-    #[case::inner_out_of_bounds(
-        "abcd",
-        vec![0..2, 2..6],
-        Err(TransactionError::RangeOutOfBounds { index: 1, start: 2, end: 6, len: 4 }),
-    )]
-    fn validate_disjoint_edits_cases(
-        #[case] buf: &str,
-        #[case] ranges: Vec<Range<usize>>,
-        #[case] expected: Result<(), TransactionError>,
-    ) {
-        let edits: Vec<_> = ranges
-            .into_iter()
-            .map(|r| edit(r, "X", PostEditCursor::End))
-            .collect();
-        assert_eq!(validate_disjoint_edits(buf, &edits), expected);
-    }
-
-    #[rstest]
-    #[case::empty("abcdef", vec![], Ok(()))]
-    #[case::single("abcdef", vec![1..3], Ok(()))]
-    #[case::disjoint("abcdef", vec![0..2, 4..6], Ok(()))]
-    #[case::touching("abcdef", vec![0..2, 2..4], Ok(()))]
-    #[case::overlapping_non_decreasing_starts("abcdef", vec![1..4, 1..3, 2..5], Ok(()))]
-    #[case::descending_start(
-        "abcdef",
-        vec![3..5, 1..2],
-        Err(TransactionError::Unsorted { index: 1, prev_start: 3, next_start: 1 }),
-    )]
-    #[case::inner_invalid_boundary(
-        "café",
-        vec![0..2, 3..4],
-        Err(TransactionError::InvalidCharBoundary { index: 1, offset: 4 }),
-    )]
-    fn validate_sorted_edits_cases(
-        #[case] buf: &str,
-        #[case] ranges: Vec<Range<usize>>,
-        #[case] expected: Result<(), TransactionError>,
-    ) {
-        let edits: Vec<_> = ranges
-            .into_iter()
-            .map(|r| edit(r, "", PostEditCursor::Start))
-            .collect();
-        assert_eq!(validate_sorted_edits(buf, &edits), expected);
-    }
-
-    #[rstest]
-    #[case::disjoint_deletes(
-        vec![(0..2, ""), (4..6, "")],
-        vec![(0..2, ""), (4..6, "")],
-        vec![0, 1],
-    )]
-    #[case::touching_deletes(
-        vec![(1..3, ""), (3..5, "")],
-        vec![(1..3, ""), (3..5, "")],
-        vec![0, 1],
-    )]
-    #[case::touching_zero_width(
-        vec![(5..5, ""), (5..5, "")],
-        vec![(5..5, ""), (5..5, "")],
-        vec![0, 1],
-    )]
-    #[case::partial_overlap_delete_delete(
-        vec![(1..4, ""), (2..5, "")],
-        vec![(1..5, "")],
-        vec![0, 0],
-    )]
-    #[case::contained_delete_delete(
-        vec![(1..6, ""), (2..4, "")],
-        vec![(1..6, "")],
-        vec![0, 0],
-    )]
-    #[case::partial_overlap_delete_replace(
-        vec![(1..4, ""), (2..5, "X")],
-        vec![(1..4, "")],
-        vec![0, 0],
-    )]
-    #[case::contained_delete_replace(
-        vec![(1..6, ""), (2..4, "X")],
-        vec![(1..6, "")],
-        vec![0, 0],
-    )]
-    #[case::partial_overlap_replace_delete(
-        vec![(1..4, "X"), (2..5, "")],
-        vec![(1..4, "X")],
-        vec![0, 0],
-    )]
-    #[case::contained_replace_delete(
-        vec![(1..6, "X"), (2..4, "")],
-        vec![(1..6, "X")],
-        vec![0, 0],
-    )]
-    #[case::partial_overlap_replace_replace(
-        vec![(0..2, "ba"), (1..3, "cb")],
-        vec![(0..2, "ba")],
-        vec![0, 0],
-    )]
-    #[case::contained_replace_replace(
-        vec![(0..4, "X"), (1..3, "Y")],
-        vec![(0..4, "X")],
-        vec![0, 0],
-    )]
-    #[case::chain_overlap_then_touching(
-        vec![(1..4, ""), (2..5, ""), (5..6, "")],
-        vec![(1..5, ""), (5..6, "")],
-        vec![0, 0, 1],
-    )]
-    fn coalesce_edits_cases(
-        #[case] input: Vec<(Range<usize>, &str)>,
-        #[case] expected_edits: Vec<(Range<usize>, &str)>,
-        #[case] expected_map: Vec<usize>,
-    ) {
-        fn to_edits<'a>(specs: Vec<(Range<usize>, &'a str)>) -> Vec<Edit<'a>> {
-            specs
-                .into_iter()
-                .map(|(r, s)| edit(r, s, PostEditCursor::Start))
-                .collect()
-        }
-        let (coalesced, mapping) = coalesce_edits(&to_edits(input));
-        assert_eq!(coalesced, to_edits(expected_edits));
-        assert_eq!(mapping, expected_map);
-    }
-
-    #[rstest]
-    #[case::point_inserts(
-        "foo bar baz",
-        vec![
-            (0..0, ">>", PostEditCursor::End),
-            (4..4, ">>", PostEditCursor::End),
-            (8..8, ">>", PostEditCursor::End),
-        ],
-        ">>foo >>bar >>baz",
-        vec![Cursor::point(2), Cursor::point(8), Cursor::point(14)],
-    )]
-    #[case::mixed_grow_shrink_multibyte_utf8(
-        "α β γ",
-        vec![
-            (0..2, "alpha", PostEditCursor::Select),
-            (3..5, "b", PostEditCursor::Start),
-            (6..8, "γ!", PostEditCursor::SelectBackward),
-        ],
-        "alpha b γ!",
-        vec![Cursor::new(0, 5), Cursor::point(6), Cursor::new(11, 8)],
-    )]
-    #[case::touching_deletes(
-        "abcdef",
-        vec![
-            (1..3, "", PostEditCursor::Start),
-            (3..5, "", PostEditCursor::Start),
-        ],
-        "af",
-        vec![Cursor::point(1), Cursor::point(1)],
-    )]
-    fn apply_disjoint_edits_cases(
-        #[case] buf: &str,
-        #[case] specs: Vec<(Range<usize>, &str, PostEditCursor)>,
-        #[case] expected_buf: &str,
-        #[case] expected_cursors: Vec<Cursor>,
-    ) {
-        let edits: Vec<_> = specs.into_iter().map(|(r, s, m)| edit(r, s, m)).collect();
-        let (out, resolved) = apply_disjoint_edits(buf, &edits);
-        assert_eq!(out, expected_buf);
-        assert_eq!(resolved, expected_cursors);
-    }
-
-    #[rstest]
-    #[case::too_few(vec![], 0)]
-    #[case::too_many(vec![0..1, 2..3], 2)]
-    fn apply_edits_cursor_count_mismatch_is_atomic(
-        #[case] ranges: Vec<Range<usize>>,
-        #[case] actual: usize,
-    ) {
-        let mut buf = String::from("hello");
-        let mut cursors = SingleCursor::default();
-        cursors.set_primary(Cursor::point(2));
-
-        let edits: Vec<_> = ranges
-            .into_iter()
-            .map(|r| edit(r, "a", PostEditCursor::End))
-            .collect();
-        assert_eq!(
-            apply_edits(&mut buf, &mut cursors, &edits, OverlapPolicy::Reject),
-            Err(TransactionError::CursorCountMismatch {
-                expected: 1,
-                actual,
-            })
-        );
-        assert_eq!(buf, "hello");
-        assert_eq!(cursors.primary(), Cursor::point(2));
-    }
-
     #[test]
-    fn apply_edits_single_cursor_fast_path_and_atomicity() {
+    fn apply_single_edit_and_atomicity() {
         let mut buf = String::from("abcde");
-        let mut cursors = SingleCursor::default();
-        cursors.set_primary(Cursor::new(1, 3));
-
-        apply_edits(
-            &mut buf,
-            &mut cursors,
-            &[edit(1..3, "XYZ", PostEditCursor::Select)],
-            OverlapPolicy::Reject,
-        )
-        .unwrap();
+        let cursor = apply_single_edit(&mut buf, &edit(1..3, "XYZ", PostEditCursor::Select)).unwrap();
         assert_eq!(buf, "aXYZde");
-        assert_eq!(cursors.primary(), Cursor::new(1, 4));
+        assert_eq!(cursor, Cursor::new(1, 4));
 
-        // Validation error leaves buffer and cursor untouched.
         assert_eq!(
-            apply_edits(
-                &mut buf,
-                &mut cursors,
-                &[edit(0..99, "!", PostEditCursor::End)],
-                OverlapPolicy::Reject,
-            ),
+            apply_single_edit(&mut buf, &edit(0..99, "!", PostEditCursor::End)),
             Err(TransactionError::RangeOutOfBounds {
                 index: 0,
                 start: 0,
@@ -614,13 +412,255 @@ mod tests {
             })
         );
         assert_eq!(buf, "aXYZde");
-        assert_eq!(cursors.primary(), Cursor::new(1, 4));
     }
 
     #[cfg(feature = "multicursor")]
-    mod multicursor_tests {
+    mod multi_edit_tests {
         use super::*;
-        use crate::core_editor::cursor_set::MultiCursor;
+        use crate::core_editor::cursor_set::{MultiCursor, SingleCursor};
+
+        #[rstest]
+        #[case::empty("abcdef", vec![], Ok(()))]
+        #[case::single("abcdef", vec![1..3], Ok(()))]
+        #[case::disjoint("abcdef", vec![0..2, 4..6], Ok(()))]
+        #[case::touching_and_zero_width("abcdef", vec![0..2, 2..4, 4..4], Ok(()))]
+        #[case::overlapping(
+            "abcdef",
+            vec![0..3, 2..5],
+            Err(TransactionError::Overlapping { index: 1, prev_end: 3, next_start: 2 }),
+        )]
+        #[case::unsorted(
+            "abcdef",
+            vec![4..6, 0..2],
+            Err(TransactionError::Unsorted { index: 1, prev_start: 4, next_start: 0 }),
+        )]
+        #[case::inner_out_of_bounds(
+            "abcd",
+            vec![0..2, 2..6],
+            Err(TransactionError::RangeOutOfBounds { index: 1, start: 2, end: 6, len: 4 }),
+        )]
+        fn validate_disjoint_edits_cases(
+            #[case] buf: &str,
+            #[case] ranges: Vec<Range<usize>>,
+            #[case] expected: Result<(), TransactionError>,
+        ) {
+            let edits: Vec<_> = ranges
+                .into_iter()
+                .map(|r| edit(r, "X", PostEditCursor::End))
+                .collect();
+            assert_eq!(validate_edits(buf, &edits, OverlapPolicy::Reject), expected);
+        }
+
+        #[rstest]
+        #[case::empty("abcdef", vec![], Ok(()))]
+        #[case::single("abcdef", vec![1..3], Ok(()))]
+        #[case::disjoint("abcdef", vec![0..2, 4..6], Ok(()))]
+        #[case::touching("abcdef", vec![0..2, 2..4], Ok(()))]
+        #[case::overlapping_non_decreasing_starts("abcdef", vec![1..4, 1..3, 2..5], Ok(()))]
+        #[case::descending_start(
+            "abcdef",
+            vec![3..5, 1..2],
+            Err(TransactionError::Unsorted { index: 1, prev_start: 3, next_start: 1 }),
+        )]
+        #[case::inner_invalid_boundary(
+            "café",
+            vec![0..2, 3..4],
+            Err(TransactionError::InvalidCharBoundary { index: 1, offset: 4 }),
+        )]
+        fn validate_sorted_edits_cases(
+            #[case] buf: &str,
+            #[case] ranges: Vec<Range<usize>>,
+            #[case] expected: Result<(), TransactionError>,
+        ) {
+            let edits: Vec<_> = ranges
+                .into_iter()
+                .map(|r| edit(r, "", PostEditCursor::Start))
+                .collect();
+            assert_eq!(
+                validate_edits(buf, &edits, OverlapPolicy::Coalesce),
+                expected
+            );
+        }
+
+        #[rstest]
+        #[case::disjoint_deletes(
+            vec![(0..2, ""), (4..6, "")],
+            vec![(0..2, ""), (4..6, "")],
+            vec![0, 1],
+        )]
+        #[case::touching_deletes(
+            vec![(1..3, ""), (3..5, "")],
+            vec![(1..3, ""), (3..5, "")],
+            vec![0, 1],
+        )]
+        #[case::touching_zero_width(
+            vec![(5..5, ""), (5..5, "")],
+            vec![(5..5, ""), (5..5, "")],
+            vec![0, 1],
+        )]
+        #[case::partial_overlap_delete_delete(
+            vec![(1..4, ""), (2..5, "")],
+            vec![(1..5, "")],
+            vec![0, 0],
+        )]
+        #[case::contained_delete_delete(
+            vec![(1..6, ""), (2..4, "")],
+            vec![(1..6, "")],
+            vec![0, 0],
+        )]
+        #[case::partial_overlap_delete_replace(
+            vec![(1..4, ""), (2..5, "X")],
+            vec![(1..4, "")],
+            vec![0, 0],
+        )]
+        #[case::contained_delete_replace(
+            vec![(1..6, ""), (2..4, "X")],
+            vec![(1..6, "")],
+            vec![0, 0],
+        )]
+        #[case::partial_overlap_replace_delete(
+            vec![(1..4, "X"), (2..5, "")],
+            vec![(1..4, "X")],
+            vec![0, 0],
+        )]
+        #[case::contained_replace_delete(
+            vec![(1..6, "X"), (2..4, "")],
+            vec![(1..6, "X")],
+            vec![0, 0],
+        )]
+        #[case::partial_overlap_replace_replace(
+            vec![(0..2, "ba"), (1..3, "cb")],
+            vec![(0..2, "ba")],
+            vec![0, 0],
+        )]
+        #[case::contained_replace_replace(
+            vec![(0..4, "X"), (1..3, "Y")],
+            vec![(0..4, "X")],
+            vec![0, 0],
+        )]
+        #[case::chain_overlap_then_touching(
+            vec![(1..4, ""), (2..5, ""), (5..6, "")],
+            vec![(1..5, ""), (5..6, "")],
+            vec![0, 0, 1],
+        )]
+        fn coalesce_edits_cases(
+            #[case] input: Vec<(Range<usize>, &str)>,
+            #[case] expected_edits: Vec<(Range<usize>, &str)>,
+            #[case] expected_map: Vec<usize>,
+        ) {
+            fn to_edits<'a>(specs: Vec<(Range<usize>, &'a str)>) -> Vec<Edit<'a>> {
+                specs
+                    .into_iter()
+                    .map(|(r, s)| edit(r, s, PostEditCursor::Start))
+                    .collect()
+            }
+            let (coalesced, mapping) = coalesce_edits(&to_edits(input));
+            assert_eq!(coalesced, to_edits(expected_edits));
+            assert_eq!(mapping, expected_map);
+        }
+
+        #[rstest]
+        #[case::point_inserts(
+            "foo bar baz",
+            vec![
+                (0..0, ">>", PostEditCursor::End),
+                (4..4, ">>", PostEditCursor::End),
+                (8..8, ">>", PostEditCursor::End),
+            ],
+            ">>foo >>bar >>baz",
+            vec![Cursor::point(2), Cursor::point(8), Cursor::point(14)],
+        )]
+        #[case::mixed_grow_shrink_multibyte_utf8(
+            "α β γ",
+            vec![
+                (0..2, "alpha", PostEditCursor::Select),
+                (3..5, "b", PostEditCursor::Start),
+                (6..8, "γ!", PostEditCursor::SelectBackward),
+            ],
+            "alpha b γ!",
+            vec![Cursor::new(0, 5), Cursor::point(6), Cursor::new(11, 8)],
+        )]
+        #[case::touching_deletes(
+            "abcdef",
+            vec![
+                (1..3, "", PostEditCursor::Start),
+                (3..5, "", PostEditCursor::Start),
+            ],
+            "af",
+            vec![Cursor::point(1), Cursor::point(1)],
+        )]
+        fn apply_disjoint_edits_cases(
+            #[case] buf: &str,
+            #[case] specs: Vec<(Range<usize>, &str, PostEditCursor)>,
+            #[case] expected_buf: &str,
+            #[case] expected_cursors: Vec<Cursor>,
+        ) {
+            let edits: Vec<_> = specs.into_iter().map(|(r, s, m)| edit(r, s, m)).collect();
+            let (out, resolved) = apply_disjoint_edits(buf, &edits);
+            assert_eq!(out, expected_buf);
+            assert_eq!(resolved, expected_cursors);
+        }
+
+        #[rstest]
+        #[case::too_few(vec![], 0)]
+        #[case::too_many(vec![0..1, 2..3], 2)]
+        fn apply_edits_cursor_count_mismatch_is_atomic(
+            #[case] ranges: Vec<Range<usize>>,
+            #[case] actual: usize,
+        ) {
+            let mut buf = String::from("hello");
+            let mut cursors = SingleCursor::default();
+            cursors.set_primary(Cursor::point(2));
+
+            let edits: Vec<_> = ranges
+                .into_iter()
+                .map(|r| edit(r, "a", PostEditCursor::End))
+                .collect();
+            assert_eq!(
+                apply_edits(&mut buf, &mut cursors, &edits, OverlapPolicy::Reject),
+                Err(TransactionError::CursorCountMismatch {
+                    expected: 1,
+                    actual,
+                })
+            );
+            assert_eq!(buf, "hello");
+            assert_eq!(cursors.primary(), Cursor::point(2));
+        }
+
+        #[test]
+        fn apply_edits_single_cursor_fast_path_and_atomicity() {
+            let mut buf = String::from("abcde");
+            let mut cursors = SingleCursor::default();
+            cursors.set_primary(Cursor::new(1, 3));
+
+            apply_edits(
+                &mut buf,
+                &mut cursors,
+                &[edit(1..3, "XYZ", PostEditCursor::Select)],
+                OverlapPolicy::Reject,
+            )
+            .unwrap();
+            assert_eq!(buf, "aXYZde");
+            assert_eq!(cursors.primary(), Cursor::new(1, 4));
+
+            // Validation error leaves buffer and cursor untouched.
+            assert_eq!(
+                apply_edits(
+                    &mut buf,
+                    &mut cursors,
+                    &[edit(0..99, "!", PostEditCursor::End)],
+                    OverlapPolicy::Reject,
+                ),
+                Err(TransactionError::RangeOutOfBounds {
+                    index: 0,
+                    start: 0,
+                    end: 99,
+                    len: 6,
+                })
+            );
+            assert_eq!(buf, "aXYZde");
+            assert_eq!(cursors.primary(), Cursor::new(1, 4));
+        }
 
         #[test]
         fn reject_policy_applies_merges_touching_and_tracks_primary() {
