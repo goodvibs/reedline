@@ -119,7 +119,7 @@ impl LineBuffer {
     /// anchor fixed. ([`Cursor::move_head`] alone would turn a point into a
     /// spurious selection.)
     fn set_head(&mut self, head: usize) {
-        let cursor = move_cursor_head(self.cursor(), head);
+        let cursor = self.cursor().set_head_preserving_point(head);
         self.cursors.set_primary(cursor);
     }
 
@@ -286,7 +286,7 @@ impl LineBuffer {
 
     /// Reset the insertion point to the start of the buffer
     pub fn move_to_start(&mut self) {
-        self.cursors.map_all(|c| move_cursor_head(c, 0));
+        self.cursors.map_all(|c| c.set_head_preserving_point(0));
     }
 
     /// Byte offset of the first character on the line containing the cursor.
@@ -298,7 +298,7 @@ impl LineBuffer {
 
     /// Move the cursor before the first character of the line
     pub fn move_to_line_start(&mut self) {
-        self.map_cursors(|buf, c| move_cursor_head(c, line::start_of_line(buf, c.head())));
+        self.map_cursors(|buf, c| c.set_head_preserving_point(line::start_of_line(buf, c.head())));
     }
 
     /// Byte offset of the first non-whitespace character on the line
@@ -307,12 +307,14 @@ impl LineBuffer {
     /// newline exists, returns the buffer length. Pure accessor — does not
     /// mutate state.
     pub fn line_non_blank_start_index(&self) -> usize {
-        line_non_blank_start_at(&self.lines, self.cursor().head())
+        line::non_blank_start_or_eol(&self.lines, self.cursor().head())
     }
 
     /// Move the cursor before the first non whitespace character of the line
     pub fn move_to_line_non_blank_start(&mut self) {
-        self.map_cursors(|buf, c| move_cursor_head(c, line_non_blank_start_at(buf, c.head())));
+        self.map_cursors(|buf, c| {
+            c.set_head_preserving_point(line::non_blank_start_or_eol(buf, c.head()))
+        });
     }
 
     /// Move cursor position to the end of the line
@@ -320,13 +322,13 @@ impl LineBuffer {
     /// Insertion will append to the line.
     /// Cursor on top of the potential `\n` or `\r` of `\r\n`
     pub fn move_to_line_end(&mut self) {
-        self.map_cursors(|buf, c| move_cursor_head(c, line::end_of_line(buf, c.head())));
+        self.map_cursors(|buf, c| c.set_head_preserving_point(line::end_of_line(buf, c.head())));
     }
 
     /// Set the insertion point *behind* the last character.
     pub fn move_to_end(&mut self) {
         let len = self.lines.len();
-        self.cursors.map_all(|c| move_cursor_head(c, len));
+        self.cursors.map_all(|c| c.set_head_preserving_point(len));
     }
 
     /// Get the length of the buffer
@@ -414,12 +416,12 @@ impl LineBuffer {
 
     /// Move cursor position *behind* the next unicode grapheme to the right
     pub fn move_right(&mut self) {
-        self.map_cursors(|buf, c| move_cursor_head(c, next_grapheme_boundary(buf, c.head())));
+        self.map_cursors(|buf, c| c.set_head_preserving_point(next_grapheme_boundary(buf, c.head())));
     }
 
     /// Move cursor position *in front of* the next unicode grapheme to the left
     pub fn move_left(&mut self) {
-        self.map_cursors(|buf, c| move_cursor_head(c, prev_grapheme_boundary(buf, c.head())));
+        self.map_cursors(|buf, c| c.set_head_preserving_point(prev_grapheme_boundary(buf, c.head())));
     }
 
     /// Insert a single character at the insertion point and move right
@@ -589,12 +591,12 @@ impl LineBuffer {
 
     /// Gets the range of the word the current edit position is pointing to
     pub fn current_word_range(&self) -> Range<usize> {
-        current_word_range_at(&self.lines, self.cursor().head())
+        word::current_word_range(&self.lines, self.cursor().head())
     }
 
     /// Range over the current line (the one the cursor head is on).
     pub fn current_line_range(&self) -> Range<usize> {
-        line_range_at(&self.lines, self.cursor().head())
+        line::line_range(&self.lines, self.cursor().head())
     }
 
     /// Replaces the whole word under the cursor with `change` of it and moves
@@ -602,7 +604,7 @@ impl LineBuffer {
     fn map_current_word(&mut self, mut change: impl FnMut(&str) -> String) {
         self.cursors
             .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
-                let change_range = current_word_range_at(buf, cursor.head());
+                let change_range = word::current_word_range(buf, cursor.head());
                 let changed = change(&buf[change_range.clone()]);
                 Edit {
                     range: change_range,
@@ -693,7 +695,7 @@ impl LineBuffer {
                     WordEdge::Start,
                     Direction::Backward,
                 );
-                move_cursor_head(cursor, start)
+                cursor.set_head_preserving_point(start)
             } else {
                 cursor
             }
@@ -800,7 +802,7 @@ impl LineBuffer {
     pub fn swap_words(&mut self) {
         self.cursors
             .edit_with(&mut self.lines, OverlapPolicy::Coalesce, |buf, cursor| {
-                let word_1_range = current_word_range_at(buf, cursor.head());
+                let word_1_range = word::current_word_range(buf, cursor.head());
                 let after_word_1 = word::locate_word(
                     buf,
                     cursor.head(),
@@ -808,7 +810,7 @@ impl LineBuffer {
                     WordEdge::End,
                     Direction::Forward,
                 );
-                let word_2_range = current_word_range_at(buf, after_word_1);
+                let word_2_range = word::current_word_range(buf, after_word_1);
 
                 if word_1_range != word_2_range && word_1_range.end <= word_2_range.start {
                     let mut swapped = String::with_capacity(word_2_range.end - word_1_range.start);
@@ -836,9 +838,9 @@ impl LineBuffer {
         self.map_cursors(|buf, cursor| {
             let initial_offset = cursor.caret(buf);
             if initial_offset == 0 {
-                move_cursor_head(cursor, next_grapheme_boundary(buf, cursor.head()))
+                cursor.set_head_preserving_point(next_grapheme_boundary(buf, cursor.head()))
             } else if initial_offset == buf.len() {
-                move_cursor_head(cursor, prev_grapheme_boundary(buf, cursor.head()))
+                cursor.set_head_preserving_point(prev_grapheme_boundary(buf, cursor.head()))
             } else {
                 cursor
             }
@@ -874,39 +876,39 @@ impl LineBuffer {
     /// column is measured from the caret and the previous line is found by
     /// arithmetic — no cursor mutation, and no head-vs-caret straddle to panic on.
     pub(crate) fn line_up_target(&self) -> Option<usize> {
-        line_up_target_at(&self.lines, self.insertion_point())
+        line::line_up_target(&self.lines, self.insertion_point())
     }
 
     /// Byte offset one line down at the caret's column, or `None` on the last
     /// line. See [`line_up_target`](Self::line_up_target).
     pub(crate) fn line_down_target(&self) -> Option<usize> {
-        line_down_target_at(&self.lines, self.insertion_point())
+        line::line_down_target(&self.lines, self.insertion_point())
     }
 
     /// Moves one line up, preserving the caret's column.
     pub fn move_line_up(&mut self) {
-        self.map_cursors(|buf, c| match line_up_target_at(buf, c.caret(buf)) {
-            Some(target) => move_cursor_head(c, target),
+        self.map_cursors(|buf, c| match line::line_up_target(buf, c.caret(buf)) {
+            Some(target) => c.set_head_preserving_point(target),
             None => c,
         });
     }
 
     /// Moves one line down, preserving the caret's column.
     pub fn move_line_down(&mut self) {
-        self.map_cursors(|buf, c| match line_down_target_at(buf, c.caret(buf)) {
-            Some(target) => move_cursor_head(c, target),
+        self.map_cursors(|buf, c| match line::line_down_target(buf, c.caret(buf)) {
+            Some(target) => c.set_head_preserving_point(target),
             None => c,
         });
     }
 
     /// Checks to see if the cursor is on the first line of the buffer
     pub fn is_cursor_at_first_line(&self) -> bool {
-        is_at_first_line(&self.lines, self.insertion_point())
+        line::is_at_first_line(&self.lines, self.insertion_point())
     }
 
     /// Checks to see if the cursor is on the last line of the buffer
     pub fn is_cursor_at_last_line(&self) -> bool {
-        is_at_last_line(&self.lines, self.insertion_point())
+        line::is_at_last_line(&self.lines, self.insertion_point())
     }
 
     /// Finds index for the first occurrence of a char to the right of offset
@@ -923,7 +925,7 @@ impl LineBuffer {
     pub fn move_right_until(&mut self, c: char, current_line: bool) -> usize {
         self.map_cursors(|buf, cursor| {
             match find_char_right_at(buf, cursor.head(), c, current_line) {
-                Some(index) => move_cursor_head(cursor, index),
+                Some(index) => cursor.set_head_preserving_point(index),
                 None => cursor,
             }
         });
@@ -935,7 +937,9 @@ impl LineBuffer {
     pub fn move_right_before(&mut self, c: char, current_line: bool) -> usize {
         self.map_cursors(|buf, cursor| {
             match find_char_right_at(buf, cursor.head(), c, current_line) {
-                Some(index) => move_cursor_head(cursor, prev_grapheme_boundary(buf, index)),
+                Some(index) => {
+                    cursor.set_head_preserving_point(prev_grapheme_boundary(buf, index))
+                }
                 None => cursor,
             }
         });
@@ -947,7 +951,7 @@ impl LineBuffer {
     pub fn move_left_until(&mut self, c: char, current_line: bool) -> usize {
         self.map_cursors(
             |buf, cursor| match find_char_left_at(buf, cursor, c, current_line) {
-                Some(index) => move_cursor_head(cursor, index),
+                Some(index) => cursor.set_head_preserving_point(index),
                 None => cursor,
             },
         );
@@ -959,7 +963,7 @@ impl LineBuffer {
     pub fn move_left_before(&mut self, c: char, current_line: bool) -> usize {
         self.map_cursors(
             |buf, cursor| match find_char_left_at(buf, cursor, c, current_line) {
-                Some(index) => move_cursor_head(cursor, index + c.len_utf8()),
+                Some(index) => cursor.set_head_preserving_point(index + c.len_utf8()),
                 None => cursor,
             },
         );
@@ -1278,37 +1282,6 @@ impl LineBuffer {
     }
 }
 
-/// Move a cursor's head to `head`, keeping a point cursor as a point and
-/// preserving the anchor on an active selection.
-fn move_cursor_head(cursor: Cursor, head: usize) -> Cursor {
-    if cursor.is_empty() {
-        Cursor::point(head)
-    } else {
-        cursor.move_head(head)
-    }
-}
-
-/// Byte offset of the first non-whitespace character on the line containing `pos`.
-fn line_non_blank_start_at(buf: &str, pos: usize) -> usize {
-    let line_start = line::start_of_line(buf, pos);
-    buf[line_start..]
-        .find(|c: char| !c.is_whitespace() || c == '\n')
-        .map_or(buf.len(), |offset| line_start + offset)
-}
-
-/// Range over the line containing byte `pos`.
-///
-/// Starts on the first character after the previous line feed and is an
-/// exclusive range extending beyond the carriage return and line feed
-/// characters terminating the line.
-fn line_range_at(buf: &str, pos: usize) -> Range<usize> {
-    let start = buf[..pos].rfind('\n').map_or(0, |offset| offset + 1);
-    let end = buf[pos..]
-        .find('\n')
-        .map_or_else(|| buf.len(), |i| i + pos + 1);
-    start..end
-}
-
 fn on_whitespace_at(buf: &str, pos: usize) -> bool {
     buf[pos..]
         .chars()
@@ -1317,73 +1290,10 @@ fn on_whitespace_at(buf: &str, pos: usize) -> bool {
         .unwrap_or(false)
 }
 
-fn current_word_range_at(buf: &str, pos: usize) -> Range<usize> {
-    let right_index = word::locate_word(
-        buf,
-        pos,
-        WordKind::Unicode,
-        WordEdge::End,
-        Direction::Forward,
-    );
-    let left_index = buf[..right_index]
-        .split_word_bound_indices()
-        .rfind(|(_, word)| !is_whitespace_str(word))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    left_index..right_index
-}
-
-fn caret_column_at(buf: &str, caret: usize) -> (Range<usize>, usize) {
-    let line = line_range_at(buf, caret);
-    let col = buf[line.start..caret].graphemes(true).count();
-    (line, col)
-}
-
-fn is_at_first_line(buf: &str, caret: usize) -> bool {
-    !buf[0..caret].contains('\n')
-}
-
-fn is_at_last_line(buf: &str, caret: usize) -> bool {
-    !buf[caret..].contains('\n')
-}
-
-fn line_up_target_at(buf: &str, caret: usize) -> Option<usize> {
-    if is_at_first_line(buf, caret) {
-        return None;
-    }
-    let (cur, col) = caret_column_at(buf, caret);
-    // The previous line is the one ending at this line's start; step back
-    // over the `\n` (or `\r\n`) to land in it.
-    let prev = line_range_at(buf, prev_grapheme_boundary(buf, cur.start));
-    let line = &buf[prev.clone()];
-    // Clamp to the line's last grapheme when it is shorter than the column.
-    Some(
-        line.grapheme_indices(true)
-            .take(col + 1)
-            .last()
-            .map_or(prev.start, |(i, _)| i + prev.start),
-    )
-}
-
-fn line_down_target_at(buf: &str, caret: usize) -> Option<usize> {
-    if is_at_last_line(buf, caret) {
-        return None;
-    }
-    let (cur, col) = caret_column_at(buf, caret);
-    // The current line's exclusive range already starts the next line.
-    let next = line_range_at(buf, cur.end);
-    let line = &buf[next.clone()];
-    // A short last line (no trailing `\n`) falls back to its content end.
-    Some(line.grapheme_indices(true).nth(col).map_or_else(
-        || line::end_of_line(buf, next.start),
-        |(i, _)| i + next.start,
-    ))
-}
-
 fn find_char_right_at(buf: &str, head: usize, c: char, current_line: bool) -> Option<usize> {
     let char_offset = next_grapheme_boundary(buf, head);
     let range = if current_line {
-        char_offset..line_range_at(buf, head).end
+        char_offset..line::line_range(buf, head).end
     } else {
         char_offset..buf.len()
     };
@@ -1393,16 +1303,11 @@ fn find_char_right_at(buf: &str, head: usize, c: char, current_line: bool) -> Op
 fn find_char_left_at(buf: &str, cursor: Cursor, c: char, current_line: bool) -> Option<usize> {
     let caret = cursor.caret(buf);
     let range = if current_line {
-        line_range_at(buf, cursor.head()).start..caret
+        line::line_range(buf, cursor.head()).start..caret
     } else {
         0..caret
     };
     buf[range.clone()].rfind(c).map(|i| i + range.start)
-}
-
-/// Match any sequence of characters that are considered a word boundary
-pub(crate) fn is_whitespace_str(s: &str) -> bool {
-    s.chars().all(char::is_whitespace)
 }
 
 #[cfg(test)]

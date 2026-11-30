@@ -197,6 +197,16 @@ impl Cursor {
         }
     }
 
+    /// Move head to `new_head`, keeping a point cursor as a point and
+    /// preserving the anchor on an active selection.
+    pub fn set_head_preserving_point(self, new_head: usize) -> Self {
+        if self.is_empty() {
+            Self::point(new_head)
+        } else {
+            self.move_head(new_head)
+        }
+    }
+
     /// Collapse to a point at `head`. Used for non-selecting motions.
     pub fn collapse_to(self, head: usize) -> Self {
         Self::point(head)

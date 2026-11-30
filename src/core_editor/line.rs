@@ -6,6 +6,12 @@
 //! line-start/line-end semantics (including CRLF handling) live in one place
 //! instead of drifting across hand-rolled `find`/`rfind` copies.
 
+use std::ops::Range;
+
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::graphemes::prev_grapheme_boundary;
+
 /// Byte offset of the first character of the line containing `pos`.
 ///
 /// Returns 0 for the first line.
@@ -50,6 +56,76 @@ pub(crate) fn first_non_blank(buf: &str, pos: usize) -> Option<usize> {
 /// `None` when the line is unterminated (there is no line below).
 pub(crate) fn start_of_next_line(buf: &str, pos: usize) -> Option<usize> {
     buf[pos..].find('\n').map(|i| pos + i + 1)
+}
+
+/// Exclusive byte range covering the line containing `pos`, including any
+/// trailing `\r\n` or `\n` terminator.
+pub(crate) fn line_range(buf: &str, pos: usize) -> Range<usize> {
+    let start = start_of_line(buf, pos);
+    let end = start_of_next_line(buf, pos).unwrap_or(buf.len());
+    start..end
+}
+
+/// Byte offset of the first non-whitespace character on the line containing
+/// `pos`, or the line's terminating `\n` / buffer end when blank.
+pub(crate) fn non_blank_start_or_eol(buf: &str, pos: usize) -> usize {
+    let line_start = start_of_line(buf, pos);
+    buf[line_start..]
+        .find(|c: char| !c.is_whitespace() || c == '\n')
+        .map_or(buf.len(), |offset| line_start + offset)
+}
+
+/// Whether `caret` sits on the first line of `buf`.
+pub(crate) fn is_at_first_line(buf: &str, caret: usize) -> bool {
+    !buf[0..caret].contains('\n')
+}
+
+/// Whether `caret` sits on the last line of `buf`.
+pub(crate) fn is_at_last_line(buf: &str, caret: usize) -> bool {
+    !buf[caret..].contains('\n')
+}
+
+fn caret_column(buf: &str, caret: usize) -> (Range<usize>, usize) {
+    let line = line_range(buf, caret);
+    let col = buf[line.start..caret].graphemes(true).count();
+    (line, col)
+}
+
+/// Byte offset one line up at `caret`'s grapheme column, or `None` on the first
+/// line.
+pub(crate) fn line_up_target(buf: &str, caret: usize) -> Option<usize> {
+    if is_at_first_line(buf, caret) {
+        return None;
+    }
+    let (cur, col) = caret_column(buf, caret);
+    // The previous line is the one ending at this line's start; step back
+    // over the `\n` (or `\r\n`) to land in it.
+    let prev = line_range(buf, prev_grapheme_boundary(buf, cur.start));
+    let line = &buf[prev.clone()];
+    // Clamp to the line's last grapheme when it is shorter than the column.
+    Some(
+        line.grapheme_indices(true)
+            .take(col + 1)
+            .last()
+            .map_or(prev.start, |(i, _)| i + prev.start),
+    )
+}
+
+/// Byte offset one line down at `caret`'s grapheme column, or `None` on the last
+/// line.
+pub(crate) fn line_down_target(buf: &str, caret: usize) -> Option<usize> {
+    if is_at_last_line(buf, caret) {
+        return None;
+    }
+    let (cur, col) = caret_column(buf, caret);
+    // The current line's exclusive range already starts the next line.
+    let next = line_range(buf, cur.end);
+    let line = &buf[next.clone()];
+    // A short last line (no trailing `\n`) falls back to its content end.
+    Some(line.grapheme_indices(true).nth(col).map_or_else(
+        || end_of_line(buf, next.start),
+        |(i, _)| i + next.start,
+    ))
 }
 
 #[cfg(test)]
