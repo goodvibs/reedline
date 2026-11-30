@@ -2,6 +2,16 @@ use std::fmt;
 
 use super::cursor::Cursor;
 
+#[cfg(feature = "multicursor")]
+mod multi;
+#[cfg(feature = "multicursor")]
+#[allow(unused_imports)]
+pub use multi::{MultiCursor, MultiCursorError};
+
+#[cfg(feature = "multicursor")]
+#[allow(dead_code)]
+pub type ActiveCursors = MultiCursor;
+#[cfg(not(feature = "multicursor"))]
 #[allow(dead_code)]
 pub type ActiveCursors = SingleCursor;
 
