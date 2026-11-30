@@ -3,6 +3,9 @@ use std::ops::Range;
 
 use super::{CursorSet, SingleCursor};
 use crate::core_editor::cursor::{Cursor, Direction};
+use crate::core_editor::transaction::{
+    apply_edits, apply_single_edit, Edit, OverlapPolicy, TransactionError,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -309,13 +312,40 @@ impl CursorSet for MultiCursor {
         self.primary_index = primary_index;
         self.debug_assert_invariants();
     }
+
+    fn edit_with<'a, F>(
+        &mut self,
+        buf: &mut String,
+        policy: OverlapPolicy,
+        mut make_edit: F,
+    ) -> Result<(), TransactionError>
+    where
+        F: FnMut(&str, Cursor) -> Edit<'a>,
+    {
+        if self.cursors.len() == 1 {
+            let edit = make_edit(buf.as_str(), self.cursors[0]);
+            self.cursors[0] = apply_single_edit(buf, &edit)?;
+            self.debug_assert_invariants();
+            return Ok(());
+        }
+
+        let edits: Vec<Edit<'a>> = self
+            .cursors
+            .iter()
+            .map(|&cursor| make_edit(buf.as_str(), cursor))
+            .collect();
+        apply_edits(buf, self, &edits, policy)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use rstest::rstest;
 
     use super::*;
+    use crate::core_editor::transaction::PostEditCursor;
 
     fn assert_invariants(m: &MultiCursor) {
         assert!(m.is_non_empty(), "cursors must be non-empty");
@@ -659,5 +689,64 @@ mod tests {
         .unwrap();
         m.map_all(|c| Cursor::new(c.start(), c.end() + 2));
         assert_mc(&m, &[Cursor::new(0, 8), Cursor::new(10, 14)], 1);
+    }
+
+    #[test]
+    fn edit_with_single_cursor_fast_path() {
+        let mut buf = String::from("hello");
+        let mut m = MultiCursor::from(Cursor::new(0, 5));
+
+        m.edit_with(&mut buf, OverlapPolicy::Reject, |b, c| Edit {
+            range: c.to_range(),
+            replacement: Cow::Owned(b[c.to_range()].to_uppercase()),
+            cursor: PostEditCursor::End,
+        })
+        .unwrap();
+        assert_eq!(buf, "HELLO");
+        assert_mc(&m, &[Cursor::point(5)], 0);
+
+        let err = m.edit_with(&mut buf, OverlapPolicy::Reject, |_, _| Edit {
+            range: 0..99,
+            replacement: Cow::Borrowed("x"),
+            cursor: PostEditCursor::End,
+        });
+        assert_eq!(
+            err,
+            Err(TransactionError::RangeOutOfBounds {
+                index: 0,
+                start: 0,
+                end: 99,
+                len: 5,
+            })
+        );
+        assert_eq!(buf, "HELLO");
+        assert_mc(&m, &[Cursor::point(5)], 0);
+    }
+
+    #[test]
+    fn edit_with_multi_cursor_delegates_policies() {
+        // Reject policy: `make_edit` observes pre-edit `buf` and updates cursors atomically.
+        let mut buf = String::from("foo bar");
+        let mut m = MultiCursor::new(vec![Cursor::new(0, 3), Cursor::new(4, 7)], 1).unwrap();
+        m.edit_with(&mut buf, OverlapPolicy::Reject, |b, c| Edit {
+            range: c.to_range(),
+            replacement: Cow::Owned(b[c.to_range()].to_uppercase()),
+            cursor: PostEditCursor::Select,
+        })
+        .unwrap();
+        assert_eq!(buf, "FOO BAR");
+        assert_mc(&m, &[Cursor::new(0, 3), Cursor::new(4, 7)], 1);
+
+        // Coalesce policy: overlapping pure deletions coalesce and merge cursors.
+        let mut buf2 = String::from("abcdef");
+        let mut m2 = MultiCursor::new(vec![Cursor::point(1), Cursor::point(3)], 1).unwrap();
+        m2.edit_with(&mut buf2, OverlapPolicy::Coalesce, |_, c| Edit {
+            range: (c.start() - 1)..(c.start() + 2),
+            replacement: Cow::Borrowed(""),
+            cursor: PostEditCursor::Start,
+        })
+        .unwrap();
+        assert_eq!(buf2, "f");
+        assert_mc(&m2, &[Cursor::point(0)], 0);
     }
 }
