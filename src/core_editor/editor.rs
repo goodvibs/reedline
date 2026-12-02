@@ -19,8 +19,12 @@ use crate::enums::{
     UndoBehavior,
 };
 use crate::prompt::PromptEditMode;
+#[cfg(feature = "multicursor")]
+use crate::Pattern;
 use crate::{core_editor::get_local_clipboard, EditCommand};
 use crate::{Direction, Granularity, MotionTarget, WordEdge, WordKind};
+#[cfg(feature = "multicursor")]
+use std::borrow::Cow;
 use std::cmp::{max, min};
 use std::ops::{DerefMut, Range};
 
@@ -465,9 +469,43 @@ impl Editor {
             EditCommand::AddTextObject { text_object } => self.add_text_object(*text_object),
             EditCommand::RemoveTextObject { text_object } => self.remove_text_object(*text_object),
             EditCommand::ReplaceTextObject { old, new } => self.replace_text_object(*old, *new),
+            #[cfg(feature = "multicursor")]
+            EditCommand::CopyCursorToLine(direction) => self.copy_cursor_to_line(*direction),
+            #[cfg(feature = "multicursor")]
+            EditCommand::KeepPrimaryCursor => self.keep_primary_cursor(),
+            #[cfg(feature = "multicursor")]
+            EditCommand::RemovePrimaryCursor => self.remove_primary_cursor(),
+            #[cfg(feature = "multicursor")]
+            EditCommand::RotatePrimaryCursor(direction) => self.rotate_primary_cursor(*direction),
+            #[cfg(feature = "multicursor")]
+            EditCommand::SplitSelectionOnNewlines => self.split_selection_on_newlines(),
+            #[cfg(feature = "multicursor")]
+            EditCommand::TrimSelectionWhitespace => self.trim_selection_whitespace(),
+            #[cfg(feature = "multicursor")]
+            EditCommand::RotateSelectionContents(direction) => {
+                status = self.rotate_selection_contents(*direction);
+            }
+            #[cfg(feature = "multicursor")]
+            EditCommand::SelectMatches(pattern) => self.select_matches(pattern),
+            #[cfg(feature = "multicursor")]
+            EditCommand::SplitSelections(pattern) => self.split_selections(pattern),
+            #[cfg(feature = "multicursor")]
+            EditCommand::FilterSelections { pattern, keep } => {
+                self.filter_selections(pattern, *keep)
+            }
         }
         let leaves_selection = matches!(command.edit_type(), EditType::MoveCursor { select: true })
             || matches!(command, EditCommand::PasteAtSelectionEdge { .. })
+            || {
+                #[cfg(feature = "multicursor")]
+                {
+                    matches!(command, EditCommand::RotateSelectionContents(_))
+                }
+                #[cfg(not(feature = "multicursor"))]
+                {
+                    false
+                }
+            }
             || (matches!(
                 command,
                 EditCommand::CopySelection
@@ -488,6 +526,10 @@ impl Editor {
         }
 
         self.commit_cursor();
+
+        if status == EditCommandStatus::Inapplicable {
+            return EditCommandStatus::Inapplicable;
+        }
 
         if matches!(command.edit_type(), EditType::MoveCursor { .. })
             && *self.line_buffer.cursors() == initial_cursors
@@ -2117,6 +2159,250 @@ impl Editor {
         });
     }
 
+    #[cfg(feature = "multicursor")]
+    fn copy_cursor_to_line(&mut self, direction: Direction) {
+        let primary_idx = self.line_buffer.cursors().primary_index();
+        let tagged: Vec<(Cursor, bool)> = {
+            let buf = self.line_buffer.get_buffer();
+            let mut out = Vec::with_capacity(self.line_buffer.cursors().len() * 2);
+            for (i, &c) in self.line_buffer.cursors().cursors().iter().enumerate() {
+                let copied = line::copy_cursor_to_line(buf, c, direction);
+                if i == primary_idx {
+                    if let Some(new_c) = copied {
+                        out.push((c, false));
+                        out.push((new_c, true));
+                    } else {
+                        out.push((c, true));
+                    }
+                } else {
+                    out.push((c, false));
+                    if let Some(new_c) = copied {
+                        out.push((new_c, false));
+                    }
+                }
+            }
+            out
+        };
+        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn keep_primary_cursor(&mut self) {
+        self.line_buffer.cursors_mut().collapse_to_primary();
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn remove_primary_cursor(&mut self) {
+        let idx = self.line_buffer.cursors().primary_index();
+        let _ = self.line_buffer.cursors_mut().remove(idx);
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn rotate_primary_cursor(&mut self, direction: Direction) {
+        match direction {
+            Direction::Forward => self.line_buffer.cursors_mut().cycle_primary_forward(),
+            Direction::Backward => self.line_buffer.cursors_mut().cycle_primary_backward(),
+        }
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn split_selection_on_newlines(&mut self) {
+        let primary_idx = self.line_buffer.cursors().primary_index();
+        let tagged: Vec<(Cursor, bool)> = {
+            let buf = self.line_buffer.get_buffer();
+            let mut out = Vec::with_capacity(self.line_buffer.cursors().len());
+            for (i, &c) in self.line_buffer.cursors().cursors().iter().enumerate() {
+                let is_primary = i == primary_idx;
+                let dir = c.direction();
+                let slice = &buf[c.start()..c.end()];
+                if !slice.contains('\n') {
+                    out.push((c, is_primary));
+                    continue;
+                }
+                let mut seg_start = 0usize;
+                let mut emitted_primary = false;
+                for (nl_pos, _) in slice.match_indices('\n') {
+                    let seg_end = if nl_pos > seg_start && slice.as_bytes()[nl_pos - 1] == b'\r' {
+                        nl_pos - 1
+                    } else {
+                        nl_pos
+                    };
+                    let seg =
+                        Cursor::new(c.start() + seg_start, c.start() + seg_end).with_direction(dir);
+                    let mark = is_primary && !emitted_primary;
+                    emitted_primary = true;
+                    out.push((seg, mark));
+                    seg_start = nl_pos + 1;
+                }
+                if seg_start < slice.len() {
+                    let seg = Cursor::new(c.start() + seg_start, c.end()).with_direction(dir);
+                    let mark = is_primary && !emitted_primary;
+                    out.push((seg, mark));
+                }
+            }
+            out
+        };
+        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn trim_selection_whitespace(&mut self) {
+        self.line_buffer.map_cursors(|buf, c| {
+            let slice = &buf[c.start()..c.end()];
+            let trimmed_start = slice.trim_start();
+            if trimmed_start.is_empty() {
+                Cursor::point(c.start())
+            } else {
+                let leading = slice.len() - trimmed_start.len();
+                let trimmed = trimmed_start.trim_end();
+                let new_start = c.start() + leading;
+                let new_end = new_start + trimmed.len();
+                Cursor::new(new_start, new_end).with_direction(c.direction())
+            }
+        });
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn rotate_selection_contents(&mut self, direction: Direction) -> EditCommandStatus {
+        if self.line_buffer.cursors().len() <= 1 {
+            return EditCommandStatus::Inapplicable;
+        }
+        let (mut contents, directions): (Vec<String>, Vec<_>) = {
+            let buf = self.line_buffer.get_buffer();
+            self.line_buffer
+                .cursors()
+                .cursors()
+                .iter()
+                .map(|&c| (buf[c.start()..c.end()].to_owned(), c.direction()))
+                .unzip()
+        };
+        match direction {
+            Direction::Forward => contents.rotate_right(1),
+            Direction::Backward => contents.rotate_left(1),
+        }
+        self.line_buffer
+            .edit_cursors_indexed(OverlapPolicy::Reject, |i, _, c| Edit {
+                range: c.to_range(),
+                replacement: Cow::Borrowed(contents[i].as_str()),
+                cursor: PostEditCursor::Select,
+            });
+        let primary_idx = self.line_buffer.cursors().primary_index();
+        let tagged: Vec<(Cursor, bool)> = self
+            .line_buffer
+            .cursors()
+            .cursors()
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let directed = directions.get(i).map_or(c, |&dir| c.with_direction(dir));
+                (directed, i == primary_idx)
+            })
+            .collect();
+        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+        EditCommandStatus::Applied
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn select_matches(&mut self, pattern: &Pattern) {
+        let Some(compiled) = CompiledPattern::compile(pattern) else {
+            return;
+        };
+        let primary_idx = self.line_buffer.cursors().primary_index();
+        let mut tagged: Vec<(Cursor, bool)> = Vec::new();
+        let mut has_primary = false;
+        {
+            let buf = self.line_buffer.get_buffer();
+            for (i, &c) in self.line_buffer.cursors().cursors().iter().enumerate() {
+                let is_primary = i == primary_idx;
+                let dir = c.direction();
+                let slice = &buf[c.start()..c.end()];
+                for range in compiled.find_ranges(slice) {
+                    let matched = Cursor::new(c.start() + range.start, c.start() + range.end)
+                        .with_direction(dir);
+                    let mark = is_primary && !has_primary;
+                    if mark {
+                        has_primary = true;
+                    }
+                    tagged.push((matched, mark));
+                }
+            }
+        }
+        if tagged.is_empty() {
+            return;
+        }
+        if !has_primary {
+            tagged[0].1 = true;
+        }
+        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn split_selections(&mut self, pattern: &Pattern) {
+        let Some(compiled) = CompiledPattern::compile(pattern) else {
+            return;
+        };
+        let primary_idx = self.line_buffer.cursors().primary_index();
+        let tagged: Vec<(Cursor, bool)> = {
+            let buf = self.line_buffer.get_buffer();
+            let mut out = Vec::with_capacity(self.line_buffer.cursors().len());
+            for (i, &c) in self.line_buffer.cursors().cursors().iter().enumerate() {
+                let is_primary = i == primary_idx;
+                let dir = c.direction();
+                let slice = &buf[c.start()..c.end()];
+                let matches = compiled.find_ranges(slice);
+                if matches.is_empty() {
+                    out.push((c, is_primary));
+                    continue;
+                }
+                let mut seg_start = 0usize;
+                let mut emitted_primary = false;
+                for m in matches {
+                    let seg =
+                        Cursor::new(c.start() + seg_start, c.start() + m.start).with_direction(dir);
+                    let mark = is_primary && !emitted_primary;
+                    emitted_primary = true;
+                    out.push((seg, mark));
+                    seg_start = m.end;
+                }
+                let seg = Cursor::new(c.start() + seg_start, c.end()).with_direction(dir);
+                let mark = is_primary && !emitted_primary;
+                out.push((seg, mark));
+            }
+            out
+        };
+        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn filter_selections(&mut self, pattern: &Pattern, keep: bool) {
+        let Some(compiled) = CompiledPattern::compile(pattern) else {
+            return;
+        };
+        let primary_idx = self.line_buffer.cursors().primary_index();
+        let mut tagged: Vec<(Cursor, bool)> = Vec::new();
+        let mut has_primary = false;
+        {
+            let buf = self.line_buffer.get_buffer();
+            for (i, &c) in self.line_buffer.cursors().cursors().iter().enumerate() {
+                let slice = &buf[c.start()..c.end()];
+                if compiled.is_match(slice) == keep {
+                    let is_primary = i == primary_idx;
+                    if is_primary {
+                        has_primary = true;
+                    }
+                    tagged.push((c, is_primary));
+                }
+            }
+        }
+        if tagged.is_empty() {
+            return;
+        }
+        if !has_primary {
+            tagged[0].1 = true;
+        }
+        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+    }
+
     #[cfg(test)]
     fn operate(&mut self, selection: Cursor, verb: OperatorVerb, granularity: Granularity) {
         self.operate_cursors(verb, granularity, |_, _| Some(selection));
@@ -2161,6 +2447,49 @@ impl Editor {
                 check_next,
             },
         )
+    }
+}
+
+#[cfg(feature = "multicursor")]
+enum CompiledPattern<'a> {
+    Literal(&'a str),
+    #[cfg(feature = "regex")]
+    Regex(regex::Regex),
+}
+
+#[cfg(feature = "multicursor")]
+impl<'a> CompiledPattern<'a> {
+    fn compile(pattern: &'a Pattern) -> Option<Self> {
+        match pattern {
+            Pattern::Literal(s) => (!s.is_empty()).then_some(Self::Literal(s.as_str())),
+            #[cfg(feature = "regex")]
+            Pattern::Regex(pat) => {
+                if pat.is_empty() {
+                    None
+                } else {
+                    regex::Regex::new(pat).ok().map(Self::Regex)
+                }
+            }
+        }
+    }
+
+    fn is_match(&self, haystack: &str) -> bool {
+        match self {
+            Self::Literal(needle) => haystack.contains(needle),
+            #[cfg(feature = "regex")]
+            Self::Regex(re) => re.is_match(haystack),
+        }
+    }
+
+    fn find_ranges(&self, haystack: &str) -> Vec<Range<usize>> {
+        match self {
+            Self::Literal(needle) => haystack
+                .match_indices(needle)
+                .map(|(start, m)| start..start + m.len())
+                .collect(),
+            #[cfg(feature = "regex")]
+            Self::Regex(re) => re.find_iter(haystack).map(|m| m.range()).collect(),
+        }
     }
 }
 
@@ -7049,6 +7378,374 @@ mod test {
             ed.run_edit_command(&EditCommand::Redo);
             assert_eq!(ed.get_buffer(), "!foo !bar");
             assert_eq!(cursors_of(&ed), vec![Cursor::point(1), Cursor::point(6)]);
+        }
+
+        #[test]
+        fn copy_cursor_to_line_forward_backward_and_inapplicable() {
+            let mut ed = multi_editor("foo\nbar\nbaz", PromptEditMode::Emacs, &[Cursor::new(0, 3)]);
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::CopyCursorToLine(Direction::Backward)),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(0, 3), Cursor::new(4, 7)]);
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 1);
+
+            // Second copy duplicates onto line 3 and advances primary.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(0, 3), Cursor::new(4, 7), Cursor::new(8, 11)]
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 2);
+
+            // Already covering all lines -> Inapplicable.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward)),
+                EditCommandStatus::Inapplicable
+            );
+        }
+
+        #[test]
+        fn keep_remove_and_rotate_primary_cursor() {
+            let mut ed = multi_editor(
+                "aa bb cc",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 2), Cursor::new(3, 5), Cursor::new(6, 8)],
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 0);
+
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 1);
+
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Backward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 0);
+
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Backward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 2);
+
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RemovePrimaryCursor),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(0, 2), Cursor::new(3, 5)]);
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 1);
+
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::KeepPrimaryCursor),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(3, 5)]);
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 0);
+
+            // Single cursor: all three are Inapplicable.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::KeepPrimaryCursor),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RemovePrimaryCursor),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward)),
+                EditCommandStatus::Inapplicable
+            );
+        }
+
+        #[test]
+        fn split_selection_on_newlines_lf_crlf_and_trailing_newline() {
+            // LF with trailing newline omitted (Helix Alt-s) + backward direction preserved.
+            let mut ed = multi_editor("foo\nbar\n", PromptEditMode::Emacs, &[Cursor::new(8, 0)]);
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SplitSelectionOnNewlines),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(3, 0), Cursor::new(7, 4)]);
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 0);
+
+            // Single-line selection -> Inapplicable.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SplitSelectionOnNewlines),
+                EditCommandStatus::Inapplicable
+            );
+
+            // CRLF with empty middle line.
+            let mut ed_crlf =
+                multi_editor("aa\r\n\r\nbb", PromptEditMode::Emacs, &[Cursor::new(0, 8)]);
+            assert_eq!(
+                ed_crlf.run_edit_command(&EditCommand::SplitSelectionOnNewlines),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed_crlf),
+                vec![Cursor::new(0, 2), Cursor::point(4), Cursor::new(6, 8)]
+            );
+        }
+
+        #[test]
+        fn trim_selection_whitespace_handles_mixed_and_all_whitespace() {
+            let mut ed = multi_editor(
+                "  foo  \t   \t bar ",
+                PromptEditMode::Emacs,
+                &[Cursor::new(7, 0), Cursor::new(8, 12), Cursor::new(13, 17)],
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::TrimSelectionWhitespace),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(5, 2), Cursor::point(8), Cursor::new(13, 16)]
+            );
+
+            // Already trimmed -> Inapplicable.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::TrimSelectionWhitespace),
+                EditCommandStatus::Inapplicable
+            );
+        }
+
+        #[test]
+        fn rotate_selection_contents_preserves_selections_directions_and_undo() {
+            // Single cursor -> Inapplicable (and does not push undo point).
+            let mut single = multi_editor("alpha", PromptEditMode::Emacs, &[Cursor::new(0, 5)]);
+            assert_eq!(
+                single.run_edit_command(&EditCommand::RotateSelectionContents(Direction::Forward)),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(single.get_buffer(), "alpha");
+
+            // 3 cursors with mixed directions (backward primary).
+            let mut ed = multi_editor(
+                "one two three",
+                PromptEditMode::Emacs,
+                &[Cursor::new(3, 0), Cursor::new(4, 7), Cursor::new(8, 13)],
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotateSelectionContents(Direction::Forward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(ed.get_buffer(), "three one two");
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(5, 0), Cursor::new(6, 9), Cursor::new(10, 13)]
+            );
+
+            // Rotate backward restores original text.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotateSelectionContents(Direction::Backward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(ed.get_buffer(), "one two three");
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(3, 0), Cursor::new(4, 7), Cursor::new(8, 13)]
+            );
+
+            // Undo/Redo round-trip restores both buffer and all cursors
+            // (Undo/Redo clears selections to each cursor's head).
+            ed.run_edit_command(&EditCommand::Undo);
+            assert_eq!(ed.get_buffer(), "three one two");
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::point(0), Cursor::point(9), Cursor::point(13)]
+            );
+            ed.run_edit_command(&EditCommand::Redo);
+            assert_eq!(ed.get_buffer(), "one two three");
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::point(0), Cursor::point(7), Cursor::point(13)]
+            );
+        }
+
+        #[test]
+        fn pattern_commands_literal_select_split_and_filter() {
+            // SelectMatches: finds all occurrences inside each selection.
+            let mut ed = multi_editor(
+                "foo bar foo baz foo",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 19)],
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Literal(String::new()))),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Literal("zzz".into()))),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Literal("foo".into()))),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(0, 3), Cursor::new(8, 11), Cursor::new(16, 19)]
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 0);
+
+            // SplitSelections: splits on delimiter, leaves non-matching cursor intact.
+            let mut ed_split = multi_editor(
+                "a,b,c xyz",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 5), Cursor::new(6, 9)],
+            );
+            assert_eq!(
+                ed_split
+                    .run_edit_command(&EditCommand::SplitSelections(Pattern::Literal(",".into()))),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed_split),
+                vec![
+                    Cursor::new(0, 1),
+                    Cursor::new(2, 3),
+                    Cursor::new(4, 5),
+                    Cursor::new(6, 9),
+                ]
+            );
+            assert_eq!(ed_split.line_buffer.cursors().primary_index(), 0);
+
+            // FilterSelections: keep matching, drop matching, and all-filtered-out safety.
+            let mut ed_filter = multi_editor(
+                "foo bar baz foo2",
+                PromptEditMode::Emacs,
+                &[
+                    Cursor::new(0, 3),
+                    Cursor::new(4, 7),
+                    Cursor::new(8, 11),
+                    Cursor::new(12, 16),
+                ],
+            );
+            // Move primary to "bar" (index 1) so dropping it tests promotion to index 0.
+            ed_filter.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward));
+            assert_eq!(ed_filter.line_buffer.cursors().primary_index(), 1);
+
+            // Keeping none is Inapplicable and preserves all cursors.
+            assert_eq!(
+                ed_filter.run_edit_command(&EditCommand::FilterSelections {
+                    pattern: Pattern::Literal("nope".into()),
+                    keep: true,
+                }),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(cursors_of(&ed_filter).len(), 4);
+
+            // Keep selections containing "foo".
+            assert_eq!(
+                ed_filter.run_edit_command(&EditCommand::FilterSelections {
+                    pattern: Pattern::Literal("foo".into()),
+                    keep: true,
+                }),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed_filter),
+                vec![Cursor::new(0, 3), Cursor::new(12, 16)]
+            );
+            assert_eq!(ed_filter.line_buffer.cursors().primary_index(), 0);
+
+            // Drop selections containing "2".
+            assert_eq!(
+                ed_filter.run_edit_command(&EditCommand::FilterSelections {
+                    pattern: Pattern::Literal("2".into()),
+                    keep: false,
+                }),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(cursors_of(&ed_filter), vec![Cursor::new(0, 3)]);
+        }
+
+        #[cfg(feature = "regex")]
+        #[test]
+        fn pattern_commands_regex_select_split_filter_and_invalid() {
+            let mut ed = multi_editor(
+                "item1 item22 word333",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 20)],
+            );
+            // Invalid and empty regexes are Inapplicable.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Regex(
+                    "[unclosed".into()
+                ))),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Regex(String::new()))),
+                EditCommandStatus::Inapplicable
+            );
+
+            // Select all digit runs.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Regex(r"\d+".into()))),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(4, 5), Cursor::new(10, 12), Cursor::new(17, 20)]
+            );
+
+            // FilterSelections with regex: drop single-digit matches.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::FilterSelections {
+                    pattern: Pattern::Regex(r"^\d$".into()),
+                    keep: false,
+                }),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(10, 12), Cursor::new(17, 20)]
+            );
+
+            // SplitSelections with regex whitespace.
+            let mut ed_split = multi_editor(
+                "alpha   beta\tgamma",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 18)],
+            );
+            assert_eq!(
+                ed_split
+                    .run_edit_command(&EditCommand::SplitSelections(Pattern::Regex(r"\s+".into()))),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed_split),
+                vec![Cursor::new(0, 5), Cursor::new(8, 12), Cursor::new(13, 18)]
+            );
+        }
+
+        #[test]
+        fn cursor_only_multicursor_commands_do_not_create_undo_points() {
+            let mut ed = multi_editor("foo\nbar", PromptEditMode::Emacs, &[Cursor::new(0, 3)]);
+            ed.run_edit_command(&EditCommand::InsertString("!".into()));
+            assert_eq!(ed.get_buffer(), "!\nbar");
+
+            // Run cursor-only commands; none should add an undo point.
+            ed.run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward));
+            ed.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Backward));
+            ed.run_edit_command(&EditCommand::KeepPrimaryCursor);
+
+            // A single Undo should immediately revert the InsertString edit.
+            ed.run_edit_command(&EditCommand::Undo);
+            assert_eq!(ed.get_buffer(), "foo\nbar");
         }
     }
 }

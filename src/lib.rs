@@ -238,6 +238,7 @@
 //! - `sqlite-dynlib`: the same, linked dynamically. Requires `sqlite >= 3.45.3`.
 //! - `libc`: makes crossterm use `libc` instead of `rustix` for its terminal calls.
 //! - `multicursor`: switches `LineBuffer` cursor storage from single-cursor to multi-cursor (`MultiCursor`).
+//! - `regex`: enables regular expression matching via [`Pattern::Regex`].
 //!
 //! ## Community and roadmap
 //!
@@ -265,9 +266,9 @@ pub use auto_pairs::{AutoPairAction, AutoPairContext, AutoPairs};
 mod enums;
 pub use enums::{
     Direction, EditCommand, EditCommandDiscriminants, EventStatus, FindStop, Granularity,
-    MotionTarget, MouseButton, ReedlineEvent, ReedlineEventDiscriminants, ReedlineRawEvent, Signal,
-    TextObject, TextObjectBracket, TextObjectQuote, TextObjectScope, TextObjectType, UndoBehavior,
-    WordEdge, WordKind,
+    MotionTarget, MouseButton, Pattern, ReedlineEvent, ReedlineEventDiscriminants,
+    ReedlineRawEvent, Signal, TextObject, TextObjectBracket, TextObjectQuote, TextObjectScope,
+    TextObjectType, UndoBehavior, WordEdge, WordKind,
 };
 
 mod painting;

@@ -240,6 +240,13 @@ impl MultiCursor {
         range.start
     }
 
+    pub fn replace_with_tagged(&mut self, tagged: Vec<(Cursor, bool)>) {
+        let (cursors, primary_index) = normalize_and_merge(tagged);
+        self.cursors = cursors;
+        self.primary_index = primary_index;
+        self.debug_assert_invariants();
+    }
+
     pub fn remove(&mut self, index: usize) -> Result<Cursor, MultiCursorError> {
         if index >= self.cursors.len() {
             return Err(MultiCursorError::IndexOutOfBounds {
@@ -308,10 +315,7 @@ impl CursorSet for MultiCursor {
             .enumerate()
             .map(|(i, &c)| (f(c), i == self.primary_index))
             .collect();
-        let (cursors, primary_index) = normalize_and_merge(tagged);
-        self.cursors = cursors;
-        self.primary_index = primary_index;
-        self.debug_assert_invariants();
+        self.replace_with_tagged(tagged);
     }
 
     fn edit_with<'a, F>(
