@@ -1160,6 +1160,34 @@ fn insert_char_snaps_to_grapheme_boundary(
     lb.assert_valid();
 }
 
+#[test]
+fn cursor_setters_clamp_out_of_bounds_offsets() {
+    let mut lb = LineBuffer::from("hello");
+
+    lb.set_insertion_point(100);
+    assert_eq!(lb.insertion_point(), 5);
+    assert_eq!(lb.cursor(), Cursor::point(5));
+
+    lb.set_insertion_point(2);
+    lb.set_selection_anchor(Some(100));
+    assert_eq!(lb.selection_anchor(), Some(5));
+    assert_eq!(lb.cursor(), Cursor::new(5, 2));
+
+    lb.move_head(100, true);
+    assert_eq!(lb.cursor(), Cursor::point(5));
+
+    lb.move_head(1, false);
+    lb.move_head(100, true);
+    assert_eq!(lb.cursor(), Cursor::new(1, 5));
+
+    lb.move_head(100, false);
+    assert_eq!(lb.cursor(), Cursor::point(5));
+
+    lb.set_cursor(Cursor::new(2, 100));
+    assert_eq!(lb.cursor(), Cursor::new(2, 5));
+    lb.assert_valid();
+}
+
 #[cfg(feature = "multicursor")]
 mod multicursor_tests {
     use super::*;
@@ -1355,5 +1383,51 @@ mod multicursor_tests {
         let mut lb2 = multi_buffer("\u{0301}\n\u{0301}", points(&[0, 3]), 0);
         lb2.insert_char('e');
         assert_state(&lb2, "e\u{0301}\ne\u{0301}", &points(&[3, 7]), 0);
+    }
+
+    #[test]
+    fn replace_cursors_clamps_out_of_bounds_cursors() {
+        let mut lb = LineBuffer::from("hello");
+        lb.replace_cursors(
+            vec![Cursor::new(0, 2), Cursor::new(3, 100), Cursor::point(200)],
+            1,
+        );
+        // Cursor::new(3, 100) clamps to 3..5 and merges with Cursor::point(200) clamped to 5..5.
+        assert_cursors(&lb, &[Cursor::new(0, 2), Cursor::new(3, 5)], 1);
+
+        // Distinct out-of-bounds point cursor stays clamped at EOF.
+        lb.replace_cursors(vec![Cursor::new(0, 2), Cursor::point(200)], 0);
+        assert_cursors(&lb, &[Cursor::new(0, 2), Cursor::point(5)], 0);
+
+        // Empty input is a no-op.
+        lb.replace_cursors(vec![], 0);
+        assert_cursors(&lb, &[Cursor::new(0, 2), Cursor::point(5)], 0);
+    }
+
+    #[test]
+    fn flat_map_cursors_primary_policies() {
+        // Relative::First picks the first cursor emitted for the old primary.
+        let mut lb = multi_buffer("abcdef", vec![Cursor::new(0, 2), Cursor::new(3, 6)], 1);
+        lb.flat_map_cursors(PrimaryPolicy::relative(Pick::First), |_, c, out| {
+            out.push(Cursor::point(c.start()));
+            out.push(Cursor::point(c.end()));
+        });
+        assert_cursors(&lb, &points(&[0, 2, 3, 6]), 2);
+
+        // Relative::Last picks the last cursor emitted for the old primary.
+        let mut lb = multi_buffer("abcdef", vec![Cursor::new(0, 2), Cursor::new(3, 6)], 0);
+        lb.flat_map_cursors(PrimaryPolicy::relative(Pick::Last), |_, c, out| {
+            out.push(Cursor::point(c.start()));
+            out.push(Cursor::point(c.end()));
+        });
+        assert_cursors(&lb, &points(&[0, 2, 3, 6]), 1);
+
+        // Global::Last picks the last cursor across all emitted cursors.
+        let mut lb = multi_buffer("abcdef", vec![Cursor::point(1), Cursor::point(4)], 0);
+        lb.flat_map_cursors(PrimaryPolicy::global(Pick::Last), |_, c, out| {
+            out.push(c);
+            out.push(Cursor::point(c.head() + 1));
+        });
+        assert_cursors(&lb, &points(&[1, 2, 4, 5]), 3);
     }
 }

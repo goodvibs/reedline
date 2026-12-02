@@ -1,3 +1,5 @@
+#[cfg(feature = "multicursor")]
+use super::line_buffer::{Pick, PrimaryPolicy};
 use super::{
     cursor_set::CursorSet,
     edit_stack::EditStack,
@@ -162,6 +164,17 @@ impl Default for Editor {
             cross_line_cursor: true,
         }
     }
+}
+
+/// Paint-time representation of a non-primary cursor in [`Editor`].
+#[cfg(feature = "multicursor")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CursorRenderSpan {
+    /// Selected byte range; empty (`start == end`) for a point cursor.
+    pub(crate) selection: Range<usize>,
+    /// One-grapheme byte range of the cursor's head cell, or empty (`pos..pos`
+    /// at `buf.len()`) when the head sits at EOF with no grapheme beneath it.
+    pub(crate) head_cell: Range<usize>,
 }
 
 impl Editor {
@@ -1175,7 +1188,7 @@ impl Editor {
             let eol = line::end_of_line(buf, c.head());
             if pos == eol {
                 if !c.is_empty() {
-                    Some(c.start()..c.end().min(buf.len()))
+                    Some(c.to_range())
                 } else {
                     let next = next_grapheme_boundary(buf, c.head());
                     (pos < next).then_some(pos..next)
@@ -1235,7 +1248,7 @@ impl Editor {
         let ctx = self.motion_context();
         self.cut_ranges(Granularity::CharWise, |buf, c| {
             if !c.is_empty() {
-                Some(c.start()..c.end().min(buf.len()))
+                Some(c.to_range())
             } else {
                 let pos = ctx.caret(buf, c);
                 let next = next_grapheme_boundary(buf, c.head());
@@ -1348,9 +1361,8 @@ impl Editor {
                         // Visual `r`: replace every grapheme in the selection with
                         // `character`, preserving line terminators — vim's `r`
                         // over a selection.
-                        let start = c.start();
-                        let end = c.end().min(buf.len());
-                        let replacement: String = buf[start..end]
+                        let range = c.to_range();
+                        let replacement: String = buf[range.clone()]
                             .graphemes(true)
                             .map(|g| {
                                 if g == "\n" || g == "\r\n" || g == "\r" {
@@ -1360,7 +1372,7 @@ impl Editor {
                                 }
                             })
                             .collect();
-                        (start..end, replacement)
+                        (range, replacement)
                     } else {
                         let start = c.caret(buf);
                         let end = next_grapheme_boundary(buf, start);
@@ -1460,8 +1472,8 @@ impl Editor {
         {
             return;
         }
-        self.operate_cursors(OperatorVerb::Cut, granularity, |buf, c| {
-            (!c.is_empty()).then(|| Cursor::new(c.start(), c.end().min(buf.len())))
+        self.operate_cursors(OperatorVerb::Cut, granularity, |_, c| {
+            (!c.is_empty()).then_some(c)
         });
         self.clear_selection();
     }
@@ -1480,8 +1492,8 @@ impl Editor {
         {
             return;
         }
-        self.operate_cursors(OperatorVerb::Erase, Granularity::CharWise, |buf, c| {
-            (!c.is_empty()).then(|| Cursor::new(c.start(), c.end().min(buf.len())))
+        self.operate_cursors(OperatorVerb::Erase, Granularity::CharWise, |_, c| {
+            (!c.is_empty()).then_some(c)
         });
         self.clear_selection();
     }
@@ -1496,7 +1508,7 @@ impl Editor {
                 if c.is_empty() {
                     String::new()
                 } else {
-                    buf[c.start()..c.end().min(buf.len())].to_owned()
+                    buf[c.to_range()].to_owned()
                 }
             })
             .collect()
@@ -1545,14 +1557,13 @@ impl Editor {
                     if c.is_empty() {
                         None
                     } else {
-                        let start = c.start();
-                        let end = c.end().min(buf.len());
+                        let range = c.to_range();
                         let post = if c.head() >= c.anchor() {
                             PostEditCursor::Select
                         } else {
                             PostEditCursor::SelectBackward
                         };
-                        Some((start..end, f(&buf[start..end]), post))
+                        Some((range.clone(), f(&buf[range]), post))
                     }
                 })
                 .collect()
@@ -1589,6 +1600,40 @@ impl Editor {
         });
     }
 
+    pub(crate) fn has_multiple_cursors(&self) -> bool {
+        self.line_buffer.cursors().len() > 1
+    }
+
+    #[cfg(feature = "multicursor")]
+    pub(crate) fn collapse_to_primary_cursor(&mut self) {
+        self.line_buffer.collapse_to_primary();
+    }
+
+    /// Render spans for all non-primary cursors in ascending buffer order.
+    #[cfg(feature = "multicursor")]
+    pub(crate) fn secondary_cursor_spans(&self) -> Vec<CursorRenderSpan> {
+        let buf = self.get_buffer();
+        let ctx = self.motion_context();
+        let primary_idx = self.line_buffer.cursors().primary_index();
+        let cursors = self.line_buffer.cursors().cursors();
+        cursors[..primary_idx]
+            .iter()
+            .chain(&cursors[primary_idx + 1..])
+            .map(|&c| {
+                let pos = ctx.caret(buf, c);
+                let head_cell = if pos < buf.len() {
+                    pos..next_grapheme_boundary(buf, pos)
+                } else {
+                    pos..pos
+                };
+                CursorRenderSpan {
+                    selection: c.to_range(),
+                    head_cell,
+                }
+            })
+            .collect()
+    }
+
     /// If a selection is active returns the selected range, otherwise None.
     /// The range is guaranteed to be ascending.
     pub fn get_selection(&self) -> Option<(usize, usize)> {
@@ -1617,7 +1662,7 @@ impl Editor {
     fn backspace(&mut self) {
         self.line_buffer.delete_cursors(|buf, c| {
             if !c.is_empty() {
-                c.start()..c.end().min(buf.len())
+                c.to_range()
             } else {
                 let pos = c.caret(buf);
                 prev_grapheme_boundary(buf, c.head()).min(pos)..pos
@@ -1648,7 +1693,7 @@ impl Editor {
     fn delete(&mut self) {
         self.line_buffer.delete_cursors(|buf, c| {
             if !c.is_empty() {
-                c.start()..c.end().min(buf.len())
+                c.to_range()
             } else {
                 let pos = c.caret(buf);
                 pos..next_grapheme_boundary(buf, c.head()).max(pos)
@@ -1708,11 +1753,10 @@ impl Editor {
                 .iter()
                 .map(|c| {
                     if !c.is_empty() {
-                        let start = c.start();
-                        let end = c.end().min(buf.len());
+                        let range = c.to_range();
                         (
-                            start..end,
-                            format!("{open}{}{close}", &buf[start..end]),
+                            range.clone(),
+                            format!("{open}{}{close}", &buf[range]),
                             false,
                         )
                     } else {
@@ -1849,18 +1893,13 @@ impl Editor {
                 .cursors()
                 .iter()
                 .map(|c| {
-                    let start = c.start();
-                    let end = c.end().min(buf.len());
+                    let range = c.to_range();
                     let post = if c.head() >= c.anchor() {
                         PostEditCursor::Select
                     } else {
                         PostEditCursor::SelectBackward
                     };
-                    (
-                        start..end,
-                        format!("{open}{}{close}", &buf[start..end]),
-                        post,
-                    )
+                    (range.clone(), format!("{open}{}{close}", &buf[range]), post)
                 })
                 .collect()
         };
@@ -2161,88 +2200,57 @@ impl Editor {
 
     #[cfg(feature = "multicursor")]
     fn copy_cursor_to_line(&mut self, direction: Direction) {
-        let primary_idx = self.line_buffer.cursors().primary_index();
-        let tagged: Vec<(Cursor, bool)> = {
-            let buf = self.line_buffer.get_buffer();
-            let mut out = Vec::with_capacity(self.line_buffer.cursors().len() * 2);
-            for (i, &c) in self.line_buffer.cursors().cursors().iter().enumerate() {
-                let copied = line::copy_cursor_to_line(buf, c, direction);
-                if i == primary_idx {
-                    if let Some(new_c) = copied {
-                        out.push((c, false));
-                        out.push((new_c, true));
-                    } else {
-                        out.push((c, true));
-                    }
-                } else {
-                    out.push((c, false));
-                    if let Some(new_c) = copied {
-                        out.push((new_c, false));
-                    }
+        self.line_buffer
+            .flat_map_cursors(PrimaryPolicy::relative(Pick::Last), |buf, c, out| {
+                out.push(c);
+                if let Some(new_c) = line::copy_cursor_to_line(buf, c, direction) {
+                    out.push(new_c);
                 }
-            }
-            out
-        };
-        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+            });
     }
 
     #[cfg(feature = "multicursor")]
     fn keep_primary_cursor(&mut self) {
-        self.line_buffer.cursors_mut().collapse_to_primary();
+        self.line_buffer.collapse_to_primary();
     }
 
     #[cfg(feature = "multicursor")]
     fn remove_primary_cursor(&mut self) {
         let idx = self.line_buffer.cursors().primary_index();
-        let _ = self.line_buffer.cursors_mut().remove(idx);
+        let _ = self.line_buffer.remove_cursor(idx);
     }
 
     #[cfg(feature = "multicursor")]
     fn rotate_primary_cursor(&mut self, direction: Direction) {
-        match direction {
-            Direction::Forward => self.line_buffer.cursors_mut().cycle_primary_forward(),
-            Direction::Backward => self.line_buffer.cursors_mut().cycle_primary_backward(),
-        }
+        self.line_buffer.cycle_primary(direction);
     }
 
     #[cfg(feature = "multicursor")]
     fn split_selection_on_newlines(&mut self) {
-        let primary_idx = self.line_buffer.cursors().primary_index();
-        let tagged: Vec<(Cursor, bool)> = {
-            let buf = self.line_buffer.get_buffer();
-            let mut out = Vec::with_capacity(self.line_buffer.cursors().len());
-            for (i, &c) in self.line_buffer.cursors().cursors().iter().enumerate() {
-                let is_primary = i == primary_idx;
+        self.line_buffer
+            .flat_map_cursors(PrimaryPolicy::relative(Pick::First), |buf, c, out| {
                 let dir = c.direction();
-                let slice = &buf[c.start()..c.end()];
+                let slice = &buf[c.to_range()];
                 if !slice.contains('\n') {
-                    out.push((c, is_primary));
-                    continue;
+                    out.push(c);
+                    return;
                 }
                 let mut seg_start = 0usize;
-                let mut emitted_primary = false;
                 for (nl_pos, _) in slice.match_indices('\n') {
                     let seg_end = if nl_pos > seg_start && slice.as_bytes()[nl_pos - 1] == b'\r' {
                         nl_pos - 1
                     } else {
                         nl_pos
                     };
-                    let seg =
-                        Cursor::new(c.start() + seg_start, c.start() + seg_end).with_direction(dir);
-                    let mark = is_primary && !emitted_primary;
-                    emitted_primary = true;
-                    out.push((seg, mark));
+                    out.push(
+                        Cursor::new(c.start() + seg_start, c.start() + seg_end).with_direction(dir),
+                    );
                     seg_start = nl_pos + 1;
                 }
                 if seg_start < slice.len() {
-                    let seg = Cursor::new(c.start() + seg_start, c.end()).with_direction(dir);
-                    let mark = is_primary && !emitted_primary;
-                    out.push((seg, mark));
+                    out.push(Cursor::new(c.start() + seg_start, c.end()).with_direction(dir));
                 }
-            }
-            out
-        };
-        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+            });
     }
 
     #[cfg(feature = "multicursor")]
@@ -2286,19 +2294,12 @@ impl Editor {
                 replacement: Cow::Borrowed(contents[i].as_str()),
                 cursor: PostEditCursor::Select,
             });
-        let primary_idx = self.line_buffer.cursors().primary_index();
-        let tagged: Vec<(Cursor, bool)> = self
-            .line_buffer
-            .cursors()
-            .cursors()
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| {
-                let directed = directions.get(i).map_or(c, |&dir| c.with_direction(dir));
-                (directed, i == primary_idx)
-            })
-            .collect();
-        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+        let mut idx = 0;
+        self.line_buffer.map_cursors(|_, c| {
+            let directed = directions.get(idx).map_or(c, |&dir| c.with_direction(dir));
+            idx += 1;
+            directed
+        });
         EditCommandStatus::Applied
     }
 
@@ -2307,33 +2308,16 @@ impl Editor {
         let Some(compiled) = CompiledPattern::compile(pattern) else {
             return;
         };
-        let primary_idx = self.line_buffer.cursors().primary_index();
-        let mut tagged: Vec<(Cursor, bool)> = Vec::new();
-        let mut has_primary = false;
-        {
-            let buf = self.line_buffer.get_buffer();
-            for (i, &c) in self.line_buffer.cursors().cursors().iter().enumerate() {
-                let is_primary = i == primary_idx;
+        self.line_buffer
+            .flat_map_cursors(PrimaryPolicy::relative(Pick::First), |buf, c, out| {
                 let dir = c.direction();
-                let slice = &buf[c.start()..c.end()];
-                for range in compiled.find_ranges(slice) {
-                    let matched = Cursor::new(c.start() + range.start, c.start() + range.end)
-                        .with_direction(dir);
-                    let mark = is_primary && !has_primary;
-                    if mark {
-                        has_primary = true;
-                    }
-                    tagged.push((matched, mark));
+                for range in compiled.find_ranges(&buf[c.to_range()]) {
+                    out.push(
+                        Cursor::new(c.start() + range.start, c.start() + range.end)
+                            .with_direction(dir),
+                    );
                 }
-            }
-        }
-        if tagged.is_empty() {
-            return;
-        }
-        if !has_primary {
-            tagged[0].1 = true;
-        }
-        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+            });
     }
 
     #[cfg(feature = "multicursor")]
@@ -2341,36 +2325,23 @@ impl Editor {
         let Some(compiled) = CompiledPattern::compile(pattern) else {
             return;
         };
-        let primary_idx = self.line_buffer.cursors().primary_index();
-        let tagged: Vec<(Cursor, bool)> = {
-            let buf = self.line_buffer.get_buffer();
-            let mut out = Vec::with_capacity(self.line_buffer.cursors().len());
-            for (i, &c) in self.line_buffer.cursors().cursors().iter().enumerate() {
-                let is_primary = i == primary_idx;
+        self.line_buffer
+            .flat_map_cursors(PrimaryPolicy::relative(Pick::First), |buf, c, out| {
                 let dir = c.direction();
-                let slice = &buf[c.start()..c.end()];
-                let matches = compiled.find_ranges(slice);
+                let matches = compiled.find_ranges(&buf[c.to_range()]);
                 if matches.is_empty() {
-                    out.push((c, is_primary));
-                    continue;
+                    out.push(c);
+                    return;
                 }
                 let mut seg_start = 0usize;
-                let mut emitted_primary = false;
                 for m in matches {
-                    let seg =
-                        Cursor::new(c.start() + seg_start, c.start() + m.start).with_direction(dir);
-                    let mark = is_primary && !emitted_primary;
-                    emitted_primary = true;
-                    out.push((seg, mark));
+                    out.push(
+                        Cursor::new(c.start() + seg_start, c.start() + m.start).with_direction(dir),
+                    );
                     seg_start = m.end;
                 }
-                let seg = Cursor::new(c.start() + seg_start, c.end()).with_direction(dir);
-                let mark = is_primary && !emitted_primary;
-                out.push((seg, mark));
-            }
-            out
-        };
-        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+                out.push(Cursor::new(c.start() + seg_start, c.end()).with_direction(dir));
+            });
     }
 
     #[cfg(feature = "multicursor")]
@@ -2378,29 +2349,12 @@ impl Editor {
         let Some(compiled) = CompiledPattern::compile(pattern) else {
             return;
         };
-        let primary_idx = self.line_buffer.cursors().primary_index();
-        let mut tagged: Vec<(Cursor, bool)> = Vec::new();
-        let mut has_primary = false;
-        {
-            let buf = self.line_buffer.get_buffer();
-            for (i, &c) in self.line_buffer.cursors().cursors().iter().enumerate() {
-                let slice = &buf[c.start()..c.end()];
-                if compiled.is_match(slice) == keep {
-                    let is_primary = i == primary_idx;
-                    if is_primary {
-                        has_primary = true;
-                    }
-                    tagged.push((c, is_primary));
+        self.line_buffer
+            .flat_map_cursors(PrimaryPolicy::relative(Pick::First), |buf, c, out| {
+                if compiled.is_match(&buf[c.to_range()]) == keep {
+                    out.push(c);
                 }
-            }
-        }
-        if tagged.is_empty() {
-            return;
-        }
-        if !has_primary {
-            tagged[0].1 = true;
-        }
-        self.line_buffer.cursors_mut().replace_with_tagged(tagged);
+            });
     }
 
     #[cfg(test)]
@@ -2695,11 +2649,7 @@ fn insert_clipboard_content_after(line_buffer: &mut LineBuffer, clipboard: &mut 
             // inserting.
             line_buffer.edit_cursors_indexed(OverlapPolicy::Coalesce, |i, buf, c| {
                 if !c.is_empty() {
-                    Edit::replace(
-                        c.start()..c.end().min(buf.len()),
-                        entries[i].as_str(),
-                        PostEditCursor::End,
-                    )
+                    Edit::replace(c.to_range(), entries[i].as_str(), PostEditCursor::End)
                 } else {
                     let pos = next_grapheme_boundary(buf, c.head());
                     Edit::insert(pos, entries[i].as_str())
@@ -7746,6 +7696,82 @@ mod test {
             // A single Undo should immediately revert the InsertString edit.
             ed.run_edit_command(&EditCommand::Undo);
             assert_eq!(ed.get_buffer(), "foo\nbar");
+        }
+
+        #[test]
+        fn secondary_cursor_spans_point_selection_eol_eof_and_graphemes() {
+            // Buffer: "éa\nb" (bytes: 'é'=0..2, 'a'=2..3, '\n'=3..4, 'b'=4..5)
+            // Primary at 0..0, secondary 1 at EOL (3..3), secondary 2 at EOF (5..5).
+            let mut ed = multi_editor(
+                "éa\nb",
+                PromptEditMode::Emacs,
+                &[Cursor::point(0), Cursor::point(3), Cursor::point(5)],
+            );
+            assert!(ed.has_multiple_cursors());
+            assert_eq!(
+                ed.secondary_cursor_spans(),
+                vec![
+                    CursorRenderSpan {
+                        selection: 3..3,
+                        head_cell: 3..4, // '\n'
+                    },
+                    CursorRenderSpan {
+                        selection: 5..5,
+                        head_cell: 5..5,
+                    },
+                ]
+            );
+
+            // Multi-byte grapheme point cursor: primary at 5, secondary at 0 ('é' = 0..2).
+            let mut ed_mb = multi_editor(
+                "éa\nb",
+                PromptEditMode::Emacs,
+                &[Cursor::point(0), Cursor::point(5)],
+            );
+            ed_mb.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward));
+            assert_eq!(
+                ed_mb.secondary_cursor_spans(),
+                vec![CursorRenderSpan {
+                    selection: 0..0,
+                    head_cell: 0..2,
+                }]
+            );
+
+            // Bar vs. Block caret geometry on forward selection [0..3] ("éa"):
+            // - Under Emacs (Bar): head is 3 (the '\n' right after the selection).
+            // - Under Vi(Normal) (Block): caret is 2 ('a', the last grapheme inside [0..3]).
+            let mut ed_bar = multi_editor(
+                "éa\nb",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 3), Cursor::point(4)],
+            );
+            ed_bar.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward));
+            assert_eq!(
+                ed_bar.secondary_cursor_spans(),
+                vec![CursorRenderSpan {
+                    selection: 0..3,
+                    head_cell: 3..4,
+                }]
+            );
+
+            let mut ed_block = multi_editor(
+                "éa\nb",
+                PromptEditMode::Vi(crate::PromptViMode::Normal),
+                &[Cursor::new(0, 3), Cursor::new(4, 5)],
+            );
+            ed_block.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward));
+            assert_eq!(
+                ed_block.secondary_cursor_spans(),
+                vec![CursorRenderSpan {
+                    selection: 0..3,
+                    head_cell: 2..3,
+                }]
+            );
+
+            // Collapse back to primary.
+            ed.collapse_to_primary_cursor();
+            assert!(!ed.has_multiple_cursors());
+            assert!(ed.secondary_cursor_spans().is_empty());
         }
     }
 }

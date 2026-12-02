@@ -240,7 +240,18 @@ impl MultiCursor {
         range.start
     }
 
-    pub fn replace_with_tagged(&mut self, tagged: Vec<(Cursor, bool)>) {
+    pub fn replace(&mut self, cursors: Vec<Cursor>, primary_index: usize) {
+        debug_assert!(!cursors.is_empty(), "cursors must be non-empty");
+        debug_assert!(
+            primary_index < cursors.len(),
+            "primary {primary_index} out of bounds for len {}",
+            cursors.len()
+        );
+        let tagged = cursors
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| (c, i == primary_index))
+            .collect();
         let (cursors, primary_index) = normalize_and_merge(tagged);
         self.cursors = cursors;
         self.primary_index = primary_index;
@@ -309,13 +320,8 @@ impl CursorSet for MultiCursor {
     }
 
     fn map_all<F: FnMut(Cursor) -> Cursor>(&mut self, mut f: F) {
-        let tagged: Vec<(Cursor, bool)> = self
-            .cursors
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| (f(c), i == self.primary_index))
-            .collect();
-        self.replace_with_tagged(tagged);
+        let cursors: Vec<Cursor> = self.cursors.iter().map(|&c| f(c)).collect();
+        self.replace(cursors, self.primary_index);
     }
 
     fn edit_with<'a, F>(

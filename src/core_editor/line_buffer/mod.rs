@@ -16,6 +16,62 @@ use {
     unicode_segmentation::UnicodeSegmentation,
 };
 
+/// Which slice of emitted cursors a [`PrimaryPolicy`] picks from.
+#[cfg(feature = "multicursor")]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrimaryScope {
+    /// Pick from the cursors emitted for the old primary cursor.
+    Relative,
+    /// Pick from the full list of emitted cursors.
+    Global,
+}
+
+/// Strategy for choosing a primary cursor index from a candidate slice.
+#[cfg(feature = "multicursor")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pick {
+    First,
+    Last,
+}
+
+#[cfg(feature = "multicursor")]
+impl Pick {
+    fn pick(self, cursors: &[Cursor]) -> Option<usize> {
+        (!cursors.is_empty()).then(|| match self {
+            Self::First => 0,
+            Self::Last => cursors.len() - 1,
+        })
+    }
+}
+
+/// Controls how [`LineBuffer::flat_map_cursors`] chooses the new primary cursor.
+#[cfg(feature = "multicursor")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrimaryPolicy {
+    pub(crate) scope: PrimaryScope,
+    pub(crate) picker: Pick,
+}
+
+#[cfg(feature = "multicursor")]
+#[allow(dead_code)]
+impl PrimaryPolicy {
+    pub(crate) const fn relative(picker: Pick) -> Self {
+        Self {
+            scope: PrimaryScope::Relative,
+            picker,
+        }
+    }
+
+    pub(crate) const fn global(picker: Pick) -> Self {
+        Self {
+            scope: PrimaryScope::Global,
+            picker,
+        }
+    }
+}
+
 /// In memory representation of the entered line(s) including a cursor position to facilitate cursor based editing.
 ///
 /// ## Line-ending contract
@@ -111,6 +167,16 @@ impl LineBuffer {
         self.set_head(offset);
     }
 
+    /// Clamps `pos` to `self.lines.len()`.
+    fn clamp_offset(&self, pos: usize) -> usize {
+        clamp_offset(&self.lines, pos)
+    }
+
+    /// Clamps both endpoints of `c` to `self.lines.len()`.
+    fn clamp_cursor(&self, c: Cursor) -> Cursor {
+        clamp_cursor(&self.lines, c)
+    }
+
     /// Move the head to `head`, preserving whether a selection is active.
     ///
     /// Mirrors the old bare `self.insertion_point = head` field write, which
@@ -119,6 +185,7 @@ impl LineBuffer {
     /// anchor fixed. ([`Cursor::move_head`] alone would turn a point into a
     /// spurious selection.)
     fn set_head(&mut self, head: usize) {
+        let head = self.clamp_offset(head);
         let cursor = self.cursor().set_head_preserving_point(head);
         self.cursors.set_primary(cursor);
     }
@@ -130,16 +197,105 @@ impl LineBuffer {
     }
 
     /// Returns a mutable reference to the underlying cursor set.
+    #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn cursors_mut(&mut self) -> &mut ActiveCursors {
         &mut self.cursors
+    }
+
+    /// Collapses the cursor set to only the primary cursor.
+    pub(crate) fn collapse_to_primary(&mut self) {
+        self.cursors.collapse_to_primary();
+    }
+
+    /// Removes the cursor at `index`, returning `true` if it was removed.
+    /// Returns `false` if only one cursor remains or `index` is out of range.
+    #[cfg(feature = "multicursor")]
+    pub(crate) fn remove_cursor(&mut self, index: usize) -> bool {
+        self.cursors.remove(index).is_ok()
+    }
+
+    /// Rotates which cursor is primary in the given direction.
+    #[cfg(feature = "multicursor")]
+    pub(crate) fn cycle_primary(&mut self, direction: Direction) {
+        match direction {
+            Direction::Forward => self.cursors.cycle_primary_forward(),
+            Direction::Backward => self.cursors.cycle_primary_backward(),
+        }
+    }
+
+    /// Replaces the cursor set with `cursors` and `primary` index, clamping
+    /// every cursor to the current buffer bounds and normalizing/merging overlaps.
+    /// No-op if `cursors` is empty.
+    #[cfg(feature = "multicursor")]
+    pub(crate) fn replace_cursors(&mut self, mut cursors: Vec<Cursor>, primary: usize) {
+        if cursors.is_empty() {
+            return;
+        }
+        let buf = self.lines.as_str();
+        for c in &mut cursors {
+            *c = clamp_cursor(buf, *c);
+            debug_assert!(
+                buf.is_char_boundary(c.anchor()) && buf.is_char_boundary(c.head()),
+                "replace_cursors produced non-char-boundary cursor {c:?}"
+            );
+        }
+        let primary = primary.min(cursors.len() - 1);
+        self.cursors.replace(cursors, primary);
+    }
+
+    /// Replaces each cursor with 0, 1, or many cursors pushed into `out`, then
+    /// chooses the new primary according to `policy` (falling back to index 0
+    /// if the policy yields `None`). Leaves the cursor set unchanged if nothing
+    /// is emitted overall.
+    #[cfg(feature = "multicursor")]
+    pub(crate) fn flat_map_cursors(
+        &mut self,
+        policy: PrimaryPolicy,
+        mut f: impl FnMut(&str, Cursor, &mut Vec<Cursor>),
+    ) {
+        let primary_idx = self.cursors.primary_index();
+        let mut out = Vec::with_capacity(self.cursors.len());
+        let mut from_primary = 0..0;
+        {
+            let buf = self.lines.as_str();
+            for (i, &c) in self.cursors.cursors().iter().enumerate() {
+                let before = out.len();
+                f(buf, c, &mut out);
+                if i == primary_idx {
+                    from_primary = before..out.len();
+                }
+            }
+        }
+        if out.is_empty() {
+            return;
+        }
+        let (base, slice) = match policy.scope {
+            PrimaryScope::Relative => (from_primary.start, &out[from_primary]),
+            PrimaryScope::Global => (0, out.as_slice()),
+        };
+        let primary = policy.picker.pick(slice).map_or(0, |i| base + i);
+        self.replace_cursors(out, primary);
     }
 
     /// Transforms every cursor in the cursor set using read-only access to the
     /// buffer text, normalizing and merging any colliding cursors.
     pub(crate) fn map_cursors(&mut self, mut f: impl FnMut(&str, Cursor) -> Cursor) {
         let buf = self.lines.as_str();
-        self.cursors.map_all(|c| f(buf, c));
+        self.cursors.map_all(|c| {
+            let next = f(buf, c);
+            debug_assert!(
+                next.anchor() <= buf.len() && next.head() <= buf.len(),
+                "map_cursors produced out-of-bounds cursor {next:?} for len {}",
+                buf.len()
+            );
+            let clamped = clamp_cursor(buf, next);
+            debug_assert!(
+                buf.is_char_boundary(clamped.anchor()) && buf.is_char_boundary(clamped.head()),
+                "map_cursors produced non-char-boundary cursor {clamped:?}"
+            );
+            clamped
+        });
     }
 
     /// Replaces the entire buffer string and remaps every cursor in place,
@@ -147,10 +303,24 @@ impl LineBuffer {
     pub(crate) fn replace_buffer_and_map_cursors(
         &mut self,
         new_buf: String,
-        f: impl FnMut(Cursor) -> Cursor,
+        mut f: impl FnMut(Cursor) -> Cursor,
     ) {
         self.lines = new_buf;
-        self.cursors.map_all(f);
+        let buf = self.lines.as_str();
+        self.cursors.map_all(|c| {
+            let next = f(c);
+            debug_assert!(
+                next.anchor() <= buf.len() && next.head() <= buf.len(),
+                "replace_buffer_and_map_cursors produced out-of-bounds cursor {next:?} for len {}",
+                buf.len()
+            );
+            let clamped = clamp_cursor(buf, next);
+            debug_assert!(
+                buf.is_char_boundary(clamped.anchor()) && buf.is_char_boundary(clamped.head()),
+                "replace_buffer_and_map_cursors produced non-char-boundary cursor {clamped:?}"
+            );
+            clamped
+        });
     }
 
     /// Applies one atomic buffer edit per cursor in the cursor set.
@@ -211,6 +381,7 @@ impl LineBuffer {
     /// ## Unicode safety:
     /// Not checked, improper use may cause panics in following operations
     pub(crate) fn set_cursor(&mut self, cursor: Cursor) {
+        let cursor = self.clamp_cursor(cursor);
         self.cursors.set_primary(cursor);
     }
 
@@ -224,7 +395,7 @@ impl LineBuffer {
     pub fn set_selection_anchor(&mut self, anchor: Option<usize>) {
         let head = self.cursor().head();
         let cursor = match anchor {
-            Some(anchor) => Cursor::new(anchor, head),
+            Some(anchor) => Cursor::new(self.clamp_offset(anchor), head),
             None => Cursor::point(head),
         };
         self.cursors.set_primary(cursor);
@@ -244,16 +415,16 @@ impl LineBuffer {
         let cursor = self.cursor();
 
         // Inclusivity is geometric (widened by put_cursor).
-        Some((cursor.start(), cursor.end().min(self.len())))
+        Some((cursor.start(), cursor.end()))
     }
 
     /// Deletes the selected text, if any, and leaves a point cursor where it was.
     pub(crate) fn delete_selection(&mut self) {
-        self.edit_cursors(OverlapPolicy::Reject, |buf, c| {
+        self.edit_cursors(OverlapPolicy::Reject, |_, c| {
             if c.is_empty() {
                 Edit::noop(c.head())
             } else {
-                Edit::delete(c.start()..c.end().min(buf.len()))
+                Edit::delete(c.to_range())
             }
         });
     }
@@ -265,6 +436,7 @@ impl LineBuffer {
     /// ## Unicode safety:
     /// Not checked, improper use may cause panics in following operations
     pub fn move_head(&mut self, pos: usize, select: bool) {
+        let pos = self.clamp_offset(pos);
         // `select` on a point uses `move_head`, which plants the anchor at the
         // old head (the degenerate anchor) and so opens a selection — exactly
         // the old "plant anchor at insertion_point if none" behavior.
@@ -957,6 +1129,14 @@ impl LineBuffer {
     pub(crate) fn expand_range_with_whitespace(&self, range: Range<usize>) -> Range<usize> {
         expand_range_with_whitespace_at(&self.lines, range)
     }
+}
+
+fn clamp_offset(buf: &str, pos: usize) -> usize {
+    pos.min(buf.len())
+}
+
+fn clamp_cursor(buf: &str, c: Cursor) -> Cursor {
+    Cursor::new(clamp_offset(buf, c.anchor()), clamp_offset(buf, c.head()))
 }
 
 fn on_whitespace_at(buf: &str, pos: usize) -> bool {

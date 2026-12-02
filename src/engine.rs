@@ -8,6 +8,8 @@ use std::{
 
 use nu_ansi_term::{Color, Style};
 
+#[cfg(feature = "multicursor")]
+use crate::painting::shows_on_a_blank_cell;
 use crate::{enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorConfig};
 #[cfg(feature = "bashisms")]
 use crate::{
@@ -231,6 +233,12 @@ pub struct Reedline {
     /// A distinct style for the cell under the cursor inside a selection;
     /// `None` leaves the cell on `visual_selection_style`.
     visual_selection_cursor_style: Option<Style>,
+    /// Style used for secondary selections; `None` falls back to `visual_selection_style`.
+    #[cfg(feature = "multicursor")]
+    secondary_selection_style: Option<Style>,
+    /// Style used for secondary cursor heads (including point cursors).
+    #[cfg(feature = "multicursor")]
+    secondary_cursor_style: Style,
 
     // Showcase hints based on various strategies (history, language-completion, spellcheck, etc)
     hinter: Option<Box<dyn Hinter>>,
@@ -591,6 +599,10 @@ impl Reedline {
             highlighter: buffer_highlighter,
             visual_selection_style,
             visual_selection_cursor_style: None,
+            #[cfg(feature = "multicursor")]
+            secondary_selection_style: None,
+            #[cfg(feature = "multicursor")]
+            secondary_cursor_style: Style::new().reverse(),
             hinter,
             hide_hints: false,
             status_line: None,
@@ -928,6 +940,26 @@ impl Reedline {
     #[must_use]
     pub fn with_visual_selection_cursor_style(mut self, style: Style) -> Self {
         self.visual_selection_cursor_style = Some(style);
+        self
+    }
+
+    /// A builder that configures the style used for secondary visual selections
+    /// when multiple cursors are active. Left unset, secondary selections use
+    /// the primary visual selection style.
+    #[cfg(feature = "multicursor")]
+    #[must_use]
+    pub fn with_secondary_selection_style(mut self, style: Style) -> Self {
+        self.secondary_selection_style = Some(style);
+        self
+    }
+
+    /// A builder that configures the style used for secondary cursor heads
+    /// (including point cursors) when multiple cursors are active. Defaults to
+    /// reverse video (`Style::new().reverse()`).
+    #[cfg(feature = "multicursor")]
+    #[must_use]
+    pub fn with_secondary_cursor_style(mut self, style: Style) -> Self {
+        self.secondary_cursor_style = style;
         self
     }
 
@@ -2533,6 +2565,8 @@ impl Reedline {
         let buffer = self.editor.get_buffer();
         if let Some(offset) = self.painter.screen_to_buffer_offset(snapshot, column, row) {
             if buffer.is_char_boundary(offset) {
+                #[cfg(feature = "multicursor")]
+                self.editor.collapse_to_primary_cursor();
                 self.editor.edit_buffer(
                     |buf| buf.set_insertion_point(offset),
                     UndoBehavior::MoveCursor,
@@ -2846,9 +2880,16 @@ impl Reedline {
         // sits on the closer, not on the order pairs were registered in.
         let (pair, action, converted) = match command {
             EditCommand::InsertChar(ch) => {
-                let closer_at_cursor = auto_pairs
-                    .closing_pair(*ch)
-                    .filter(|(_, close)| self.editor.is_auto_pair_closer_at_cursor(*close));
+                // Skip-closer inspects only the primary cursor, so bypass it
+                // when multiple cursors are active; `InsertPair` operates
+                // across all cursors and remains enabled.
+                let closer_at_cursor = (!self.editor.has_multiple_cursors())
+                    .then(|| {
+                        auto_pairs
+                            .closing_pair(*ch)
+                            .filter(|(_, close)| self.editor.is_auto_pair_closer_at_cursor(*close))
+                    })
+                    .flatten();
 
                 if let Some(pair) = closer_at_cursor {
                     (
@@ -2867,6 +2908,9 @@ impl Reedline {
                 }
             }
             EditCommand::Backspace => {
+                if self.editor.has_multiple_cursors() {
+                    return None;
+                }
                 let pair = auto_pairs.pairs().find(|(open, close)| {
                     self.editor.is_empty_auto_pair_at_cursor(*open, *close)
                 })?;
@@ -2905,8 +2949,9 @@ impl Reedline {
     /// [`ReedlineEvent::UntilFound`] fall through to its next event, as
     /// `Left` and `Right` already do at the edges of the line.
     fn up_command(&mut self) -> io::Result<EventStatus> {
-        // If we're at the top, then:
-        if self.editor.is_cursor_at_first_line() {
+        // If we're at the top (with a single cursor), walk back into history;
+        // with multiple cursors, move them instead of replacing the buffer.
+        if !self.editor.has_multiple_cursors() && self.editor.is_cursor_at_first_line() {
             // If we're at the top, move to previous history
             self.walk_and_report(Self::previous_history)
         } else {
@@ -2924,8 +2969,9 @@ impl Reedline {
     /// on the last line of the line being typed, with nothing newer below it.
     /// See [`up_command`](Self::up_command).
     fn down_command(&mut self) -> io::Result<EventStatus> {
-        // If we're at the bottom, then:
-        if self.editor.is_cursor_at_last_line() {
+        // If we're at the bottom (with a single cursor), walk forward in history;
+        // with multiple cursors, move them instead of replacing the buffer.
+        if !self.editor.has_multiple_cursors() && self.editor.is_cursor_at_last_line() {
             // If we're at the bottom, move to next history
             self.walk_and_report(Self::next_history)
         } else {
@@ -2958,7 +3004,9 @@ impl Reedline {
 
     /// Checks if hints should be displayed and are able to be completed
     fn hints_active(&self) -> bool {
-        !self.hide_hints && matches!(self.input_mode, InputMode::Regular)
+        !self.hide_hints
+            && matches!(self.input_mode, InputMode::Regular)
+            && !self.editor.has_multiple_cursors()
     }
 
     /// Accept the history hint, all of it when `whole`, else its next word.
@@ -3057,6 +3105,9 @@ impl Reedline {
     /// Calls [`Highlighter::should_expand_abbr`] with [`AbbrExpandContext::WordAbbreviation`]
     /// to decide whether expansion is permitted at the cursor position
     fn try_expand_abbreviation_at_cursor(&mut self, submitted: bool) -> Option<ReedlineEvent> {
+        if self.editor.has_multiple_cursors() {
+            return None;
+        }
         let buffer = self.editor.get_buffer();
         let cursor_position_in_buffer = self.editor.insertion_point();
         if cursor_position_in_buffer == 0 {
@@ -3427,6 +3478,44 @@ impl Reedline {
                 None => styled_text.style_range(from, to, self.visual_selection_style),
             }
         }
+        #[cfg(feature = "multicursor")]
+        {
+            let sel_style = self
+                .secondary_selection_style
+                .unwrap_or(self.visual_selection_style);
+            let cur_style = self.secondary_cursor_style;
+            let mut has_eof_secondary_cursor = false;
+
+            for span in self.editor.secondary_cursor_spans() {
+                if !span.selection.is_empty() {
+                    let (from, to) = (span.selection.start, span.selection.end);
+                    if !span.head_cell.is_empty() {
+                        let (cell_start, cell_end) = (span.head_cell.start, span.head_cell.end);
+                        if cell_start < to && cell_end > from {
+                            if from < cell_start {
+                                styled_text.style_range(from, cell_start, sel_style);
+                            }
+                            styled_text.style_range(cell_start, cell_end, cur_style);
+                            if cell_end < to {
+                                styled_text.style_range(cell_end, to, sel_style);
+                            }
+                        } else {
+                            styled_text.style_range(from, to, sel_style);
+                            styled_text.style_range(cell_start, cell_end, cur_style);
+                        }
+                    } else {
+                        styled_text.style_range(from, to, sel_style);
+                    }
+                } else if !span.head_cell.is_empty() {
+                    styled_text.style_range(span.head_cell.start, span.head_cell.end, cur_style);
+                }
+                has_eof_secondary_cursor |= span.head_cell.is_empty();
+            }
+
+            if has_eof_secondary_cursor && use_ansi_coloring && shows_on_a_blank_cell(&cur_style) {
+                styled_text.push((cur_style, " ".to_string()));
+            }
+        }
 
         let (before_cursor, after_cursor) = styled_text.render_around_insertion_point(
             cursor_position_in_buffer,
@@ -3751,6 +3840,8 @@ impl Reedline {
             ]);
             buffer = expanded;
         }
+        #[cfg(feature = "multicursor")]
+        self.editor.collapse_to_primary_cursor();
         self.hide_hints = true;
         // Additional repaint to show the content without hints etc.
         if let Some(transient_prompt) = self.transient_prompt.take() {
@@ -10604,5 +10695,242 @@ mod tests {
         assert!(!paint[..prompt_at].contains("\x1b[J"), "{paint:?}");
         assert!(paint.contains(STATUS_TEXT), "{paint:?}");
         assert_eq!(paint.contains("foot2"), !footer.is_empty(), "{paint:?}");
+    }
+
+    #[cfg(feature = "multicursor")]
+    mod multicursor_engine_tests {
+        use super::*;
+        use crate::{
+            AutoPairs, DefaultHinter, Direction, EditCommand, HistoryItem, MouseClickMode, Pattern,
+        };
+
+        fn multicursor_engine(text: &str) -> Reedline {
+            let mut rl = Reedline::create();
+            rl.editor
+                .run_edit_command(&EditCommand::InsertString(text.to_string()));
+            rl
+        }
+
+        #[test]
+        fn secondary_cursors_and_selections_paint_with_default_and_custom_styles() {
+            let mut rl = multicursor_engine("foo\nfoo");
+            rl.editor
+                .run_edit_command(&EditCommand::MoveToStart { select: true });
+            rl.editor
+                .run_edit_command(&EditCommand::SelectMatches(Pattern::Literal("foo".into())));
+            assert!(rl.editor.has_multiple_cursors());
+
+            // `MoveToStart { select: true }` produces backward selections, so the
+            // secondary match [4..7] has head at byte 4 ('f') and body "oo".
+            let default_sel = Style::new().on(Color::LightGray);
+            let default_cur = Style::new().reverse();
+            let out = repaint_output_on(&mut rl, 10);
+            assert!(
+                out.contains(&default_sel.paint("foo").to_string()),
+                "expected primary selection highlight in {out:?}"
+            );
+            assert!(
+                out.contains(&default_cur.paint("f").to_string()),
+                "expected reversed secondary head cell in {out:?}"
+            );
+            assert!(
+                out.contains(&default_sel.paint("oo").to_string()),
+                "expected secondary selection body in {out:?}"
+            );
+
+            // Custom secondary styles.
+            let custom_sel = Style::new().on(Color::Blue);
+            let custom_cur = Style::new().on(Color::Yellow);
+            let mut rl_custom = rl
+                .with_secondary_selection_style(custom_sel)
+                .with_secondary_cursor_style(custom_cur);
+            let out_custom = repaint_output_on(&mut rl_custom, 10);
+            assert!(
+                out_custom.contains(&custom_cur.paint("f").to_string()),
+                "expected custom secondary cursor style in {out_custom:?}"
+            );
+            assert!(
+                out_custom.contains(&custom_sel.paint("oo").to_string()),
+                "expected custom secondary selection style in {out_custom:?}"
+            );
+
+            // Secondary point cursor at EOF (primary at 0, secondary at 7):
+            // renders a synthetic reversed space cell at EOF without shifting primary.
+            let mut rl_eof = multicursor_engine("foo\nfoo");
+            rl_eof
+                .editor
+                .run_edit_command(&EditCommand::MoveToStart { select: false });
+            rl_eof
+                .editor
+                .run_edit_command(&EditCommand::MoveToLineEnd { select: false }); // col 3 ('\n')
+            rl_eof
+                .editor
+                .run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward));
+            // Rotate primary back to line 1 so secondary sits at EOF (byte 7).
+            rl_eof
+                .editor
+                .run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Backward));
+            assert_eq!(rl_eof.editor.insertion_point(), 3);
+            let out_eof = repaint_output_on(&mut rl_eof, 10);
+            assert!(
+                out_eof.contains(&default_cur.paint(" ").to_string()),
+                "expected synthetic reversed EOF space cell in {out_eof:?}"
+            );
+        }
+
+        #[test]
+        fn secondary_point_cursor_at_eol_paints_styled_blank_cell() {
+            // Buffer "ab\ncd": put primary at line 2 col 2 (EOF = 5) and secondary at 2 ('\n').
+            let mut rl = multicursor_engine("ab\ncd");
+            rl.editor
+                .run_edit_command(&EditCommand::MoveToStart { select: false }); // at 0 ('a')
+            rl.editor
+                .run_edit_command(&EditCommand::MoveToLineEnd { select: false }); // at 2 ('\n')
+            rl.editor
+                .run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward));
+            // Now primary is at line 2 col 2 (EOF = 5) and secondary is at 2 ('\n').
+            let cur_style = Style::new().on(Color::Red);
+            let mut rl = rl.with_secondary_cursor_style(cur_style);
+            let out = repaint_output_on(&mut rl, 10);
+            // Styled '\n' renders as a styled blank cell " ".
+            assert!(
+                out.contains(&cur_style.paint(" ").to_string()),
+                "expected styled EOL blank cell for secondary cursor in {out:?}"
+            );
+        }
+
+        #[test]
+        fn hints_and_abbreviations_are_suppressed_with_multiple_cursors() {
+            let mut history = Box::new(FileBackedHistory::new(10).unwrap());
+            history
+                .save(HistoryItem::from_command_line("echo hello"))
+                .unwrap();
+
+            let mut rl = Reedline::create()
+                .with_history(history)
+                .with_hinter(Box::new(DefaultHinter::default()))
+                .with_abbreviations(HashMap::from([("ll".to_string(), "ls -la".to_string())]));
+            rl.editor
+                .run_edit_command(&EditCommand::InsertString("ll\nll".into()));
+            rl.editor
+                .run_edit_command(&EditCommand::MoveToStart { select: false });
+            rl.editor
+                .run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward));
+            assert!(rl.editor.has_multiple_cursors());
+
+            assert!(!rl.hints_active());
+            assert!(rl.try_expand_abbreviation_at_cursor(true).is_none());
+
+            // Collapsing back to a single cursor re-enables hints.
+            rl.editor.collapse_to_primary_cursor();
+            assert!(rl.hints_active());
+        }
+
+        #[test]
+        fn auto_pairs_insert_pair_multi_cursor_but_bypass_skip_closer_and_backspace_pair() {
+            let mut rl =
+                multicursor_engine("foo\nbar").with_auto_pairs(AutoPairs::new([('(', ')')]));
+            rl.editor
+                .run_edit_command(&EditCommand::MoveToStart { select: true });
+            rl.editor
+                .run_edit_command(&EditCommand::SplitSelectionOnNewlines);
+            assert!(rl.editor.has_multiple_cursors());
+
+            // AutoPairAction::Open wraps every cursor's selection.
+            rl.run_edit_commands(&[EditCommand::InsertChar('(')]);
+            assert_eq!(rl.editor.get_buffer(), "(foo)\n(bar)");
+
+            // Point cursors: put primary inside empty `()` and secondary at a plain char.
+            let mut rl2 =
+                multicursor_engine("()\nab").with_auto_pairs(AutoPairs::new([('(', ')')]));
+            rl2.editor
+                .run_edit_command(&EditCommand::MoveToStart { select: false });
+            rl2.editor
+                .run_edit_command(&EditCommand::MoveRight { select: false }); // between '(' and ')'
+            rl2.editor
+                .run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward));
+            // Rotate primary back to line 1 (between '(' and ')') so primary sees empty pair & closer.
+            rl2.editor
+                .run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Backward));
+            assert!(rl2.editor.has_multiple_cursors());
+
+            // Typing ')' should insert ')' at both cursors instead of SkipExistingCloser moving right.
+            rl2.run_edit_commands(&[EditCommand::InsertChar(')')]);
+            assert_eq!(rl2.editor.get_buffer(), "())\na)b");
+
+            // Undo back to "()\nab", then Backspace should delete one char at each cursor (not BackspacePair).
+            rl2.run_edit_commands(&[EditCommand::Undo]);
+            assert_eq!(rl2.editor.get_buffer(), "()\nab");
+            rl2.run_edit_commands(&[EditCommand::Backspace]);
+            assert_eq!(rl2.editor.get_buffer(), ")\nb");
+        }
+
+        #[test]
+        fn up_and_down_do_not_recall_history_with_multiple_cursors() {
+            let mut history = Box::new(FileBackedHistory::new(10).unwrap());
+            history
+                .save(HistoryItem::from_command_line("old_history_entry"))
+                .unwrap();
+
+            let mut rl = Reedline::create().with_history(history);
+            rl.editor
+                .run_edit_command(&EditCommand::InsertString("line1\nline2".into()));
+            rl.editor
+                .run_edit_command(&EditCommand::MoveToStart { select: false });
+            rl.editor
+                .run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward));
+            // Rotate primary to line 1 so primary is on the first line.
+            rl.editor
+                .run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Backward));
+            assert!(rl.editor.has_multiple_cursors());
+
+            // Up must NOT recall history even though primary is on the first line.
+            rl.up_command().unwrap();
+            assert_eq!(rl.editor.get_buffer(), "line1\nline2");
+
+            // Down must NOT recall history even when primary is on the last line.
+            rl.editor
+                .run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward));
+            rl.down_command().unwrap();
+            assert_eq!(rl.editor.get_buffer(), "line1\nline2");
+        }
+
+        #[test]
+        fn mouse_click_and_submit_collapse_secondary_cursors() {
+            let mut rl =
+                multicursor_engine("hello\nworld").with_mouse_click(MouseClickMode::Enabled);
+            rl.editor
+                .run_edit_command(&EditCommand::MoveToStart { select: false });
+            rl.editor
+                .run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward));
+            assert!(rl.editor.has_multiple_cursors());
+
+            // Paint once so `last_render_snapshot` is populated, then click column 2 on row 0.
+            repaint_output_on(&mut rl, 10);
+            let snapshot = rl
+                .last_render_snapshot
+                .clone()
+                .expect("snapshot populated after repaint");
+            rl.handle_mouse_click(snapshot.first_buffer_col + 2, snapshot.prompt_start_row)
+                .unwrap();
+            assert!(!rl.editor.has_multiple_cursors());
+            assert_eq!(rl.editor.insertion_point(), 2);
+
+            // Re-establish two cursors and submit: final repaint must not contain
+            // a reversed secondary cursor cell, and cursors must collapse.
+            rl.editor
+                .run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward));
+            assert!(rl.editor.has_multiple_cursors());
+            let start = rl.painter.captured_for_test().len();
+            let status = rl.submit_buffer(&DefaultPrompt::default()).unwrap();
+            assert!(matches!(status, EventStatus::Exits(Signal::Success(_))));
+            assert!(!rl.editor.has_multiple_cursors());
+            let submitted_paint =
+                String::from_utf8_lossy(&rl.painter.captured_for_test()[start..]).into_owned();
+            assert!(
+                !submitted_paint.contains(&Style::new().reverse().paint("r").to_string()),
+                "submit repaint should not draw secondary cursor: {submitted_paint:?}"
+            );
+        }
     }
 }

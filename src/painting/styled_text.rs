@@ -155,7 +155,7 @@ impl StyledText {
 /// `Style::reverse()` is the one that matters in practice: it is the natural way
 /// to write a selection style and it leaves `background` at `None`, so a check
 /// for a background alone silently excludes it.
-fn shows_on_a_blank_cell(style: &Style) -> bool {
+pub(crate) fn shows_on_a_blank_cell(style: &Style) -> bool {
     style.background.is_some() || style.is_reverse || style.is_underline || style.is_strikethrough
 }
 
