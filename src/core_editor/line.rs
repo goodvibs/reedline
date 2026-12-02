@@ -134,11 +134,67 @@ pub(crate) fn line_down_target(buf: &str, caret: usize) -> Option<usize> {
 }
 
 #[cfg(feature = "multicursor")]
-fn col_to_byte(buf: &str, line_start: usize, content_end: usize, col: usize) -> usize {
-    buf[line_start..content_end]
-        .grapheme_indices(true)
-        .nth(col)
-        .map_or(content_end, |(i, _)| line_start + i)
+struct LineSpan {
+    start: usize,
+    content_end: usize,
+    end: usize,
+}
+
+#[cfg(feature = "multicursor")]
+enum LinePos {
+    /// Grapheme column within the line's content (clamped to `content_end`).
+    Column(usize),
+    /// Past the line's terminator (`\n` or `\r\n`).
+    PastTerminator,
+}
+
+#[cfg(feature = "multicursor")]
+impl LineSpan {
+    fn containing(buf: &str, pos: usize) -> Self {
+        let range = line_range(buf, pos);
+        Self {
+            start: range.start,
+            content_end: end_of_line(buf, range.start),
+            end: range.end,
+        }
+    }
+
+    fn adjacent(&self, buf: &str, direction: Direction) -> Option<Self> {
+        match direction {
+            Direction::Forward => {
+                (!is_at_last_line(buf, self.start)).then(|| Self::containing(buf, self.end))
+            }
+            Direction::Backward => (!is_at_first_line(buf, self.start))
+                .then(|| Self::containing(buf, prev_grapheme_boundary(buf, self.start))),
+        }
+    }
+
+    fn column_of(&self, buf: &str, byte: usize) -> usize {
+        buf[self.start..byte.min(self.content_end)]
+            .graphemes(true)
+            .count()
+    }
+
+    fn byte_at(&self, buf: &str, pos: LinePos) -> usize {
+        match pos {
+            LinePos::PastTerminator => self.end,
+            LinePos::Column(col) => buf[self.start..self.content_end]
+                .grapheme_indices(true)
+                .nth(col)
+                .map_or(self.content_end, |(i, _)| self.start + i),
+        }
+    }
+}
+
+#[cfg(feature = "multicursor")]
+fn source_line_for(buf: &str, cursor: Cursor, direction: Direction) -> LineSpan {
+    let probe = match direction {
+        // `cursor.end()` is exclusive, so step back one grapheme to keep a
+        // selection ending right after `\n` on its own line rather than the next.
+        Direction::Forward if !cursor.is_empty() => prev_grapheme_boundary(buf, cursor.end()),
+        _ => cursor.start(),
+    };
+    LineSpan::containing(buf, probe)
 }
 
 /// Project `cursor` onto the adjacent line in `direction`, preserving grapheme
@@ -153,53 +209,22 @@ pub(crate) fn copy_cursor_to_line(
     cursor: Cursor,
     direction: Direction,
 ) -> Option<Cursor> {
-    let source_line = match direction {
-        Direction::Forward => {
-            let anchor_pos = if cursor.is_empty() {
-                cursor.start()
-            } else {
-                prev_grapheme_boundary(buf, cursor.end())
-            };
-            line_range(buf, anchor_pos)
-        }
-        Direction::Backward => line_range(buf, cursor.start()),
-    };
+    let source = source_line_for(buf, cursor, direction);
+    let target = source.adjacent(buf, direction)?;
 
-    let target_line = match direction {
-        Direction::Forward => {
-            if is_at_last_line(buf, source_line.start) {
-                return None;
-            }
-            line_range(buf, source_line.end)
-        }
-        Direction::Backward => {
-            if is_at_first_line(buf, source_line.start) {
-                return None;
-            }
-            line_range(buf, prev_grapheme_boundary(buf, source_line.start))
-        }
-    };
+    // Restrict multi-line cursors to the portion lying on `source`.
+    let start_byte = cursor.start().clamp(source.start, source.end);
+    let end_byte = cursor.end().clamp(source.start, source.end);
 
-    let src_start = cursor.start().max(source_line.start);
-    let src_end = cursor.end().min(source_line.end);
-    let src_content_end = end_of_line(buf, source_line.start);
-    let includes_eol = !cursor.is_empty() && src_end > src_content_end;
-
-    let start_col = buf[source_line.start..src_start.min(src_content_end)]
-        .graphemes(true)
-        .count();
-    let end_col = buf[source_line.start..src_end.min(src_content_end)]
-        .graphemes(true)
-        .count();
-
-    let tgt_content_end = end_of_line(buf, target_line.start);
-    let new_start = col_to_byte(buf, target_line.start, tgt_content_end, start_col);
-    let new_end = if includes_eol {
-        target_line.end
+    let start_pos = LinePos::Column(source.column_of(buf, start_byte));
+    let end_pos = if !cursor.is_empty() && end_byte > source.content_end {
+        LinePos::PastTerminator
     } else {
-        col_to_byte(buf, target_line.start, tgt_content_end, end_col)
+        LinePos::Column(source.column_of(buf, end_byte))
     };
 
+    let new_start = target.byte_at(buf, start_pos);
+    let new_end = target.byte_at(buf, end_pos);
     Some(Cursor::new(new_start, new_end).with_direction(cursor.direction()))
 }
 
