@@ -18,6 +18,7 @@ arboard = { version = "3.3.0", optional = true, default-features = false, featur
 ] }
 crossterm = { version = "0.29.0", features = ["serde"] }
 nu-ansi-term = "0.50.0"
+regex = { version = "1", optional = true }
 rusqlite = { version = "0.43.0", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", optional = true }
@@ -66,6 +67,11 @@ sqlite-dynlib = ["rusqlite", "serde_json", "_sqlite"]
 _sqlite = []
 system_clipboard = ["arboard"]
 libc = ["crossterm/libc"]
+# Multiple cursors. Off by default (`SingleCursor`); enabling this swaps
+# `LineBuffer`'s cursor storage to `MultiCursor`.
+multicursor = []
+# Regular expression support for `Pattern::Regex`.
+regex = ["dep:regex"]
 
 [[example]]
 name = "cwd_aware_hinter"

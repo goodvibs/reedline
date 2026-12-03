@@ -185,6 +185,16 @@ pub enum Direction {
     Backward,
 }
 
+/// Pattern used to match text in buffer selections or searches.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum Pattern {
+    /// Match an exact substring literally.
+    Literal(String),
+    /// Match using a regular expression.
+    #[cfg(feature = "regex")]
+    Regex(String),
+}
+
 impl Direction {
     pub(crate) fn reversed(self) -> Self {
         match self {
@@ -883,6 +893,51 @@ pub enum EditCommand {
         /// The new text object to replace with
         new: TextObjectType,
     },
+
+    /// Copy each cursor onto the next (`Forward`) or previous (`Backward`) line (Helix `C` / `Alt-C`)
+    #[cfg(feature = "multicursor")]
+    CopyCursorToLine(Direction),
+
+    /// Drop all secondary cursors, keeping only the primary cursor (Helix `,`)
+    #[cfg(feature = "multicursor")]
+    KeepPrimaryCursor,
+
+    /// Remove the primary cursor; no-op when only one cursor exists (Helix `Alt-,`)
+    #[cfg(feature = "multicursor")]
+    RemovePrimaryCursor,
+
+    /// Cycle the primary cursor forward or backward among all cursors (Helix `)` / `(`)
+    #[cfg(feature = "multicursor")]
+    RotatePrimaryCursor(Direction),
+
+    /// Split each multi-line selection into one selection per line (Helix `Alt-s`)
+    #[cfg(feature = "multicursor")]
+    SplitSelectionOnNewlines,
+
+    /// Trim leading and trailing whitespace from each selection (Helix `_`)
+    #[cfg(feature = "multicursor")]
+    TrimSelectionWhitespace,
+
+    /// Rotate selected text across cursors while keeping selections active (Helix `Alt-)` / `Alt-(`)
+    #[cfg(feature = "multicursor")]
+    RotateSelectionContents(Direction),
+
+    /// Select all non-overlapping matches of `Pattern` inside each current selection (Helix `s`)
+    #[cfg(feature = "multicursor")]
+    SelectMatches(Pattern),
+
+    /// Split each current selection on matches of `Pattern` (Helix `S`)
+    #[cfg(feature = "multicursor")]
+    SplitSelections(Pattern),
+
+    /// Keep (`keep: true`, Helix `K`) or drop (`keep: false`, Helix `Alt-k`) selections matching `pattern`
+    #[cfg(feature = "multicursor")]
+    FilterSelections {
+        /// Pattern to test against each selection's text
+        pattern: Pattern,
+        /// When `true`, keep matching selections; when `false`, drop them
+        keep: bool,
+    },
 }
 
 impl EditCommand {
@@ -1022,6 +1077,20 @@ impl EditCommand {
             EditCommand::Copy { .. } => EditType::NoOp,
             EditCommand::Change { .. } => EditType::EditText,
             EditCommand::Erase(_) => EditType::EditText,
+
+            #[cfg(feature = "multicursor")]
+            EditCommand::CopyCursorToLine(_)
+            | EditCommand::KeepPrimaryCursor
+            | EditCommand::RemovePrimaryCursor
+            | EditCommand::RotatePrimaryCursor(_)
+            | EditCommand::SplitSelectionOnNewlines
+            | EditCommand::TrimSelectionWhitespace
+            | EditCommand::SelectMatches(_)
+            | EditCommand::SplitSelections(_)
+            | EditCommand::FilterSelections { .. } => EditType::MoveCursor { select: true },
+
+            #[cfg(feature = "multicursor")]
+            EditCommand::RotateSelectionContents(_) => EditType::EditText,
         }
     }
 }

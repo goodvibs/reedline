@@ -1,5 +1,6 @@
 mod clip_buffer;
 mod cursor;
+mod cursor_set;
 mod edit_stack;
 mod editor;
 mod graphemes;
@@ -7,6 +8,7 @@ mod line;
 mod line_buffer;
 mod resolve;
 mod rest_policy;
+mod transaction;
 mod word;
 
 #[cfg(feature = "system_clipboard")]

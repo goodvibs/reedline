@@ -696,6 +696,7 @@ dependencies = [
  "jiff",
  "nu-ansi-term",
  "pretty_assertions",
+ "regex",
  "rstest",
  "rusqlite",
  "rustix",

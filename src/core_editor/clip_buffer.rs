@@ -8,6 +8,21 @@ pub trait Clipboard: Send {
 
     fn get(&mut self) -> (String, Granularity);
 
+    /// Store one clipboard entry per cursor (Helix-style multi-cursor register).
+    ///
+    /// Defaults to joining entries with `"\n"` and forwarding to [`set`](Self::set).
+    fn set_entries(&mut self, entries: Vec<String>, mode: Granularity) {
+        self.set(&entries.join("\n"), mode);
+    }
+
+    /// Retrieve per-cursor clipboard entries along with their granularity.
+    ///
+    /// Defaults to wrapping [`get`](Self::get) as a single entry.
+    fn get_entries(&mut self) -> (Vec<String>, Granularity) {
+        let (content, mode) = self.get();
+        (vec![content], mode)
+    }
+
     #[allow(dead_code)]
     fn clear(&mut self) {
         self.set("", Granularity::CharWise);
@@ -22,7 +37,7 @@ pub trait Clipboard: Send {
 /// Simple buffer that provides a clipboard only usable within the application/library.
 #[derive(Default)]
 pub struct LocalClipboard {
-    content: String,
+    entries: Vec<String>,
     mode: Granularity,
 }
 
@@ -35,12 +50,21 @@ impl LocalClipboard {
 
 impl Clipboard for LocalClipboard {
     fn set(&mut self, content: &str, mode: Granularity) {
-        content.clone_into(&mut self.content);
+        self.entries = vec![content.to_owned()];
         self.mode = mode;
     }
 
     fn get(&mut self) -> (String, Granularity) {
-        (self.content.clone(), self.mode)
+        (self.entries.join("\n"), self.mode)
+    }
+
+    fn set_entries(&mut self, entries: Vec<String>, mode: Granularity) {
+        self.entries = entries;
+        self.mode = mode;
+    }
+
+    fn get_entries(&mut self) -> (Vec<String>, Granularity) {
+        (self.entries.clone(), self.mode)
     }
 }
 
@@ -72,6 +96,7 @@ mod system_clipboard {
     pub struct SystemClipboard {
         cb: Arboard,
         local_copy: String,
+        local_entries: Vec<String>,
         mode: Granularity,
     }
 
@@ -80,6 +105,7 @@ mod system_clipboard {
             Ok(SystemClipboard {
                 cb: Arboard::new()?,
                 local_copy: String::new(),
+                local_entries: Vec::new(),
                 mode: Granularity::CharWise,
             })
         }
@@ -88,6 +114,7 @@ mod system_clipboard {
     impl Clipboard for SystemClipboard {
         fn set(&mut self, content: &str, mode: Granularity) {
             self.local_copy = content.to_owned();
+            self.local_entries = vec![content.to_owned()];
             let _ = self.cb.set_text(content);
             self.mode = mode;
         }
@@ -102,15 +129,32 @@ mod system_clipboard {
                 (system_content, Granularity::CharWise)
             }
         }
+
+        fn set_entries(&mut self, entries: Vec<String>, mode: Granularity) {
+            self.local_copy = entries.join("\n");
+            self.local_entries = entries;
+            let _ = self.cb.set_text(&self.local_copy);
+            self.mode = mode;
+        }
+
+        fn get_entries(&mut self) -> (Vec<String>, Granularity) {
+            let system_content = self.cb.get_text().unwrap_or_default();
+            if system_content == self.local_copy {
+                (self.local_entries.clone(), self.mode)
+            } else {
+                (vec![system_content], Granularity::CharWise)
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::get_local_clipboard;
     #[cfg(feature = "system_clipboard")]
     use super::get_system_clipboard;
+    use super::{get_local_clipboard, Clipboard};
     use crate::Granularity;
+
     #[test]
     fn reads_back_local() {
         let mut cb = get_local_clipboard();
@@ -127,6 +171,74 @@ mod tests {
         // Restore!
 
         cb.set(&previous_state, Granularity::CharWise);
+    }
+
+    #[test]
+    fn local_clipboard_multi_entries() {
+        let mut cb = get_local_clipboard();
+
+        // Empty default returns empty entries and empty joined string.
+        assert_eq!(
+            cb.get_entries(),
+            (Vec::<String>::new(), Granularity::CharWise)
+        );
+        assert_eq!(cb.get(), (String::new(), Granularity::CharWise));
+
+        // Single set() is visible as a 1-element entry list.
+        cb.set("solo", Granularity::LineWise);
+        assert_eq!(
+            cb.get_entries(),
+            (vec!["solo".to_owned()], Granularity::LineWise)
+        );
+        assert_eq!(cb.get(), ("solo".to_owned(), Granularity::LineWise));
+
+        // Multi-entry set_entries() preserves individual entries and joins with "\n" for get().
+        cb.set_entries(
+            vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()],
+            Granularity::CharWise,
+        );
+        assert_eq!(
+            cb.get_entries(),
+            (
+                vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()],
+                Granularity::CharWise
+            )
+        );
+        assert_eq!(
+            cb.get(),
+            ("alpha\nbeta\ngamma".to_owned(), Granularity::CharWise)
+        );
+    }
+
+    #[test]
+    fn default_clipboard_trait_entries_fallback() {
+        struct MinimalClipboard {
+            content: String,
+            mode: Granularity,
+        }
+        impl Clipboard for MinimalClipboard {
+            fn set(&mut self, content: &str, mode: Granularity) {
+                self.content = content.to_owned();
+                self.mode = mode;
+            }
+            fn get(&mut self) -> (String, Granularity) {
+                (self.content.clone(), self.mode)
+            }
+        }
+
+        let mut cb = MinimalClipboard {
+            content: String::new(),
+            mode: Granularity::CharWise,
+        };
+        cb.set_entries(
+            vec!["one".to_owned(), "two".to_owned()],
+            Granularity::LineWise,
+        );
+        assert_eq!(cb.get(), ("one\ntwo".to_owned(), Granularity::LineWise));
+        assert_eq!(
+            cb.get_entries(),
+            (vec!["one\ntwo".to_owned()], Granularity::LineWise)
+        );
     }
 
     #[cfg(feature = "system_clipboard")]

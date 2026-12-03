@@ -13,10 +13,11 @@
 //! — means vi-word, vi-WORD, emacs-word, and helix-word are thin variations over
 //! one definition rather than eight ad-hoc functions.
 
+use std::ops::Range;
+
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::core_editor::graphemes::{ensure_grapheme_boundary_prev, next_grapheme_boundary};
-use crate::core_editor::line_buffer::is_whitespace_str;
 use crate::enums::{Direction, WordEdge, WordKind};
 
 /// Classification of a character for word-boundary detection.
@@ -193,6 +194,28 @@ fn locate_unicode_word(buf: &str, origin: usize, edge: WordEdge, direction: Dire
             .and_then(|(i, w)| w.grapheme_indices(true).next_back().map(|(gi, _)| i + gi))
             .unwrap_or(0),
     }
+}
+
+/// Match any sequence of characters that are considered a word boundary.
+pub(crate) fn is_whitespace_str(s: &str) -> bool {
+    s.chars().all(char::is_whitespace)
+}
+
+/// Byte range of the Unicode word at or immediately following `pos`.
+pub(crate) fn current_word_range(buf: &str, pos: usize) -> Range<usize> {
+    let right_index = locate_word(
+        buf,
+        pos,
+        WordKind::Unicode,
+        WordEdge::End,
+        Direction::Forward,
+    );
+    let left_index = buf[..right_index]
+        .split_word_bound_indices()
+        .rfind(|(_, word)| !is_whitespace_str(word))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    left_index..right_index
 }
 
 #[cfg(test)]

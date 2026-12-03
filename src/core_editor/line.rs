@@ -6,6 +6,16 @@
 //! line-start/line-end semantics (including CRLF handling) live in one place
 //! instead of drifting across hand-rolled `find`/`rfind` copies.
 
+use std::ops::Range;
+
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::graphemes::prev_grapheme_boundary;
+#[cfg(feature = "multicursor")]
+use super::Cursor;
+#[cfg(feature = "multicursor")]
+use crate::Direction;
+
 /// Byte offset of the first character of the line containing `pos`.
 ///
 /// Returns 0 for the first line.
@@ -50,6 +60,172 @@ pub(crate) fn first_non_blank(buf: &str, pos: usize) -> Option<usize> {
 /// `None` when the line is unterminated (there is no line below).
 pub(crate) fn start_of_next_line(buf: &str, pos: usize) -> Option<usize> {
     buf[pos..].find('\n').map(|i| pos + i + 1)
+}
+
+/// Exclusive byte range covering the line containing `pos`, including any
+/// trailing `\r\n` or `\n` terminator.
+pub(crate) fn line_range(buf: &str, pos: usize) -> Range<usize> {
+    let start = start_of_line(buf, pos);
+    let end = start_of_next_line(buf, pos).unwrap_or(buf.len());
+    start..end
+}
+
+/// Byte offset of the first non-whitespace character on the line containing
+/// `pos`, or the line's terminating `\n` / buffer end when blank.
+pub(crate) fn non_blank_start_or_eol(buf: &str, pos: usize) -> usize {
+    let line_start = start_of_line(buf, pos);
+    buf[line_start..]
+        .find(|c: char| !c.is_whitespace() || c == '\n')
+        .map_or(buf.len(), |offset| line_start + offset)
+}
+
+/// Whether `caret` sits on the first line of `buf`.
+pub(crate) fn is_at_first_line(buf: &str, caret: usize) -> bool {
+    !buf[0..caret].contains('\n')
+}
+
+/// Whether `caret` sits on the last line of `buf`.
+pub(crate) fn is_at_last_line(buf: &str, caret: usize) -> bool {
+    !buf[caret..].contains('\n')
+}
+
+fn caret_column(buf: &str, caret: usize) -> (Range<usize>, usize) {
+    let line = line_range(buf, caret);
+    let col = buf[line.start..caret].graphemes(true).count();
+    (line, col)
+}
+
+/// Byte offset one line up at `caret`'s grapheme column, or `None` on the first
+/// line.
+pub(crate) fn line_up_target(buf: &str, caret: usize) -> Option<usize> {
+    if is_at_first_line(buf, caret) {
+        return None;
+    }
+    let (cur, col) = caret_column(buf, caret);
+    // The previous line is the one ending at this line's start; step back
+    // over the `\n` (or `\r\n`) to land in it.
+    let prev = line_range(buf, prev_grapheme_boundary(buf, cur.start));
+    let line = &buf[prev.clone()];
+    // Clamp to the line's last grapheme when it is shorter than the column.
+    Some(
+        line.grapheme_indices(true)
+            .take(col + 1)
+            .last()
+            .map_or(prev.start, |(i, _)| i + prev.start),
+    )
+}
+
+/// Byte offset one line down at `caret`'s grapheme column, or `None` on the last
+/// line.
+pub(crate) fn line_down_target(buf: &str, caret: usize) -> Option<usize> {
+    if is_at_last_line(buf, caret) {
+        return None;
+    }
+    let (cur, col) = caret_column(buf, caret);
+    // The current line's exclusive range already starts the next line.
+    let next = line_range(buf, cur.end);
+    let line = &buf[next.clone()];
+    // A short last line (no trailing `\n`) falls back to its content end.
+    Some(
+        line.grapheme_indices(true)
+            .nth(col)
+            .map_or_else(|| end_of_line(buf, next.start), |(i, _)| i + next.start),
+    )
+}
+
+#[cfg(feature = "multicursor")]
+struct LineSpan {
+    start: usize,
+    content_end: usize,
+    end: usize,
+}
+
+#[cfg(feature = "multicursor")]
+enum LinePos {
+    /// Grapheme column within the line's content (clamped to `content_end`).
+    Column(usize),
+    /// Past the line's terminator (`\n` or `\r\n`).
+    PastTerminator,
+}
+
+#[cfg(feature = "multicursor")]
+impl LineSpan {
+    fn containing(buf: &str, pos: usize) -> Self {
+        let range = line_range(buf, pos);
+        Self {
+            start: range.start,
+            content_end: end_of_line(buf, range.start),
+            end: range.end,
+        }
+    }
+
+    fn adjacent(&self, buf: &str, direction: Direction) -> Option<Self> {
+        match direction {
+            Direction::Forward => {
+                (!is_at_last_line(buf, self.start)).then(|| Self::containing(buf, self.end))
+            }
+            Direction::Backward => (!is_at_first_line(buf, self.start))
+                .then(|| Self::containing(buf, prev_grapheme_boundary(buf, self.start))),
+        }
+    }
+
+    fn column_of(&self, buf: &str, byte: usize) -> usize {
+        buf[self.start..byte.min(self.content_end)]
+            .graphemes(true)
+            .count()
+    }
+
+    fn byte_at(&self, buf: &str, pos: LinePos) -> usize {
+        match pos {
+            LinePos::PastTerminator => self.end,
+            LinePos::Column(col) => buf[self.start..self.content_end]
+                .grapheme_indices(true)
+                .nth(col)
+                .map_or(self.content_end, |(i, _)| self.start + i),
+        }
+    }
+}
+
+#[cfg(feature = "multicursor")]
+fn source_line_for(buf: &str, cursor: Cursor, direction: Direction) -> LineSpan {
+    let probe = match direction {
+        // `cursor.end()` is exclusive, so step back one grapheme to keep a
+        // selection ending right after `\n` on its own line rather than the next.
+        Direction::Forward if !cursor.is_empty() => prev_grapheme_boundary(buf, cursor.end()),
+        _ => cursor.start(),
+    };
+    LineSpan::containing(buf, probe)
+}
+
+/// Project `cursor` onto the adjacent line in `direction`, preserving grapheme
+/// columns (clamped to the target line's content end) and cursor direction.
+///
+/// For multi-line selections, projects from the edge line in `direction`
+/// (`end()` line for `Forward`, `start()` line for `Backward`). Returns `None`
+/// if already at the first/last line of `buf`.
+#[cfg(feature = "multicursor")]
+pub(crate) fn copy_cursor_to_line(
+    buf: &str,
+    cursor: Cursor,
+    direction: Direction,
+) -> Option<Cursor> {
+    let source = source_line_for(buf, cursor, direction);
+    let target = source.adjacent(buf, direction)?;
+
+    // Restrict multi-line cursors to the portion lying on `source`.
+    let start_byte = cursor.start().clamp(source.start, source.end);
+    let end_byte = cursor.end().clamp(source.start, source.end);
+
+    let start_pos = LinePos::Column(source.column_of(buf, start_byte));
+    let end_pos = if !cursor.is_empty() && end_byte > source.content_end {
+        LinePos::PastTerminator
+    } else {
+        LinePos::Column(source.column_of(buf, end_byte))
+    };
+
+    let new_start = target.byte_at(buf, start_pos);
+    let new_end = target.byte_at(buf, end_pos);
+    Some(Cursor::new(new_start, new_end).with_direction(cursor.direction()))
 }
 
 #[cfg(test)]
@@ -118,5 +294,92 @@ mod tests {
         assert_eq!(start_of_next_line("ab\ncd", 0), Some(3));
         assert_eq!(start_of_next_line("ab\ncd", 4), None);
         assert_eq!(start_of_next_line("ab\r\ncd", 0), Some(4));
+    }
+
+    #[cfg(feature = "multicursor")]
+    #[test]
+    fn copy_cursor_to_line_forward_and_backward() {
+        let buf = "abcd\nefgh\nijkl";
+        // Forward range: "bc" (1..3) -> "fg" (6..8)
+        assert_eq!(
+            copy_cursor_to_line(buf, Cursor::new(1, 3), Direction::Forward),
+            Some(Cursor::new(6, 8))
+        );
+        // Backward selection preserves direction: "cb" (8..6) -> "bc" (3..1)
+        assert_eq!(
+            copy_cursor_to_line(buf, Cursor::new(8, 6), Direction::Backward),
+            Some(Cursor::new(3, 1))
+        );
+        // Point cursor
+        assert_eq!(
+            copy_cursor_to_line(buf, Cursor::point(2), Direction::Forward),
+            Some(Cursor::point(7))
+        );
+        // Buffer edges return None
+        assert_eq!(
+            copy_cursor_to_line(buf, Cursor::new(0, 2), Direction::Backward),
+            None
+        );
+        assert_eq!(
+            copy_cursor_to_line(buf, Cursor::new(10, 12), Direction::Forward),
+            None
+        );
+    }
+
+    #[cfg(feature = "multicursor")]
+    #[test]
+    fn copy_cursor_to_line_clamps_short_and_empty_lines() {
+        // Target line shorter than selection end
+        assert_eq!(
+            copy_cursor_to_line("abcd\nef", Cursor::new(1, 4), Direction::Forward),
+            Some(Cursor::new(6, 7))
+        );
+        // Target line shorter than selection start -> point at target content end
+        assert_eq!(
+            copy_cursor_to_line("abcd\ne", Cursor::new(2, 4), Direction::Forward),
+            Some(Cursor::point(6))
+        );
+        // Empty target line -> point at empty line start
+        assert_eq!(
+            copy_cursor_to_line("abcd\n\nefgh", Cursor::new(1, 3), Direction::Forward),
+            Some(Cursor::point(5))
+        );
+    }
+
+    #[cfg(feature = "multicursor")]
+    #[test]
+    fn copy_cursor_to_line_crlf_and_full_line_selection() {
+        let buf = "foo\r\nbar\r\nbaz";
+        // Full-line selection including \r\n projects to next line including \r\n
+        assert_eq!(
+            copy_cursor_to_line(buf, Cursor::new(0, 5), Direction::Forward),
+            Some(Cursor::new(5, 10))
+        );
+        // From second line to unterminated last line
+        assert_eq!(
+            copy_cursor_to_line(buf, Cursor::new(5, 10), Direction::Forward),
+            Some(Cursor::new(10, 13))
+        );
+    }
+
+    #[cfg(feature = "multicursor")]
+    #[test]
+    fn copy_cursor_to_line_grapheme_columns_and_multiline_cursor() {
+        // "café" has 4 graphemes (é is 2 bytes: 3..5); col 3..4 is "é"
+        // "xyzw" has 4 ASCII bytes (6..10); col 3..4 is "w" (9..10)
+        assert_eq!(
+            copy_cursor_to_line("café\nxyzw", Cursor::new(3, 5), Direction::Forward),
+            Some(Cursor::new(9, 10))
+        );
+        // Multi-line selection projects from its edge line in `direction`
+        let buf = "aa\nbb\ncc\ndd";
+        assert_eq!(
+            copy_cursor_to_line(buf, Cursor::new(3, 8), Direction::Forward),
+            Some(Cursor::new(9, 11))
+        );
+        assert_eq!(
+            copy_cursor_to_line(buf, Cursor::new(3, 8), Direction::Backward),
+            Some(Cursor::new(0, 3))
+        );
     }
 }

@@ -1,5 +1,15 @@
+#[cfg(feature = "multicursor")]
+use super::line_buffer::{Pick, PrimaryPolicy};
 use super::{
-    edit_stack::EditStack, CaretGeometry, Clipboard, Cursor, LineBuffer, Movement, SelectionExtent,
+    cursor_set::CursorSet,
+    edit_stack::EditStack,
+    line_buffer::{
+        current_big_word_range_at, current_whitespace_range_at, expand_range_with_whitespace_at,
+        find_char_left_at, find_char_right_at, range_inside_current_pair_in_group_at,
+        range_inside_next_pair_in_group_at,
+    },
+    transaction::{Edit, OverlapPolicy, PostEditCursor},
+    word, CaretGeometry, Clipboard, Cursor, LineBuffer, Movement, SelectionExtent,
 };
 #[cfg(feature = "system_clipboard")]
 use crate::core_editor::get_system_clipboard;
@@ -11,8 +21,12 @@ use crate::enums::{
     UndoBehavior,
 };
 use crate::prompt::PromptEditMode;
+#[cfg(feature = "multicursor")]
+use crate::Pattern;
 use crate::{core_editor::get_local_clipboard, EditCommand};
 use crate::{Direction, Granularity, MotionTarget, WordEdge, WordKind};
+#[cfg(feature = "multicursor")]
+use std::borrow::Cow;
 use std::cmp::{max, min};
 use std::ops::{DerefMut, Range};
 
@@ -49,6 +63,7 @@ pub(crate) enum EditCommandStatus {
     Inapplicable,
 }
 
+#[derive(Clone, Copy)]
 enum OperatorVerb {
     Cut,
     Copy,
@@ -57,6 +72,70 @@ enum OperatorVerb {
     /// for `CharWise` spans.
     Change,
     Erase,
+}
+
+/// Snapshot of the editor's motion/caret configuration, `Copy` so it can be
+/// captured inside [`LineBuffer::map_cursors`] closures without borrowing `self`.
+#[derive(Clone, Copy)]
+struct MotionContext {
+    geom: CaretGeometry,
+    policy: RestPolicy,
+    cross_line_cursor: bool,
+}
+
+impl MotionContext {
+    fn caret(self, buf: &str, cursor: Cursor) -> usize {
+        if self.policy == RestPolicy::Between {
+            cursor.head()
+        } else {
+            cursor.caret(buf)
+        }
+    }
+
+    fn resolve_head(self, buf: &str, origin: usize, target: MotionTarget) -> usize {
+        let head = resolve_motion(buf, origin, target, self.geom).head;
+        if let MotionTarget::Grapheme(direction) = target {
+            if self.geom == CaretGeometry::Block && !self.policy.covers_terminator() {
+                return self.grapheme_line_policy(buf, origin, head, direction);
+            }
+        }
+        head
+    }
+
+    fn grapheme_line_policy(
+        self,
+        buf: &str,
+        origin: usize,
+        head: usize,
+        direction: Direction,
+    ) -> usize {
+        if !self.cross_line_cursor {
+            // vim-strict: the caret may not leave the current line.
+            return match direction {
+                Direction::Backward => head.max(line::start_of_line(buf, origin)),
+                Direction::Forward => head.min(line::end_of_line(buf, origin)),
+            };
+        }
+        // Cross the terminator so the caret lands on a real cell, not the `\n`.
+        // Forward: skip onto the next line's first grapheme. Backward: step once
+        // more onto the previous line's last grapheme — unless that line is *also*
+        // a terminator (an empty line), where column 0 is the only cell.
+        let is_terminator = |pos: usize| buf[pos..].starts_with(['\r', '\n']);
+        if !is_terminator(head) {
+            return head;
+        }
+        match direction {
+            Direction::Forward => next_grapheme_boundary(buf, head),
+            Direction::Backward => {
+                let back = prev_grapheme_boundary(buf, head);
+                if is_terminator(back) {
+                    head // previous line is empty — rest on its column 0
+                } else {
+                    back
+                }
+            }
+        }
+    }
 }
 
 /// Build a word [`MotionTarget`] — the shared shape the legacy `*Word*` command
@@ -87,6 +166,17 @@ impl Default for Editor {
     }
 }
 
+/// Paint-time representation of a non-primary cursor in [`Editor`].
+#[cfg(feature = "multicursor")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CursorRenderSpan {
+    /// Selected byte range; empty (`start == end`) for a point cursor.
+    pub(crate) selection: Range<usize>,
+    /// One-grapheme byte range of the cursor's head cell, or empty (`pos..pos`
+    /// at `buf.len()`) when the head sits at EOF with no grapheme beneath it.
+    pub(crate) head_cell: Range<usize>,
+}
+
 impl Editor {
     /// Get the current [`LineBuffer`]
     pub const fn line_buffer(&self) -> &LineBuffer {
@@ -105,7 +195,9 @@ impl Editor {
     }
 
     pub(crate) fn run_edit_command(&mut self, command: &EditCommand) -> EditCommandStatus {
-        let initial_cursor = self.line_buffer.cursor();
+        // `SingleCursor` is `Copy`, whereas `MultiCursor` is only `Clone`.
+        #[allow(clippy::clone_on_copy)]
+        let initial_cursors = self.line_buffer.cursors().clone();
         let mut status = EditCommandStatus::Applied;
 
         match command {
@@ -134,10 +226,7 @@ impl Editor {
             #[allow(deprecated)]
             EditCommand::MoveWordRightEnd { select } => self.move_word_right(*select),
             EditCommand::MoveBigWordRightEnd { select } => self.move_big_word_right_end(*select),
-            EditCommand::Move(t) => {
-                let head = self.resolve_head(*t);
-                self.move_head_to(head, false);
-            }
+            EditCommand::Move(t) => self.apply_move(*t, false),
             // A destination-shaped target has no travel direction for `Span`'s
             // `op_end` to bake inclusivity from: whether its landing grapheme is
             // covered turns on which side of the *anchor* it falls, which only
@@ -178,98 +267,88 @@ impl Editor {
                     // landing on the boundary the previous `Extend` parked the
                     // head on.
                     let geom = self.caret_geometry();
-                    let origin = self.line_buffer.cursor().head();
-                    let op_end = resolve_motion(self.get_buffer(), origin, *t, geom).op_end;
-                    let next =
-                        self.line_buffer
-                            .cursor()
-                            .extend_span(self.get_buffer(), op_end, geom);
-                    self.place(next);
+                    self.place_cursors(|buf, c| {
+                        let op_end = resolve_motion(buf, c.head(), *t, geom).op_end;
+                        c.extend_span(buf, op_end, geom)
+                    });
                 }
             },
             EditCommand::Select(t) => match self.caret_extent() {
                 SelectionExtent::CoverLanding => {
-                    let origin = self.insertion_point();
-                    self.place(Cursor::point(origin));
-                    let head = self.resolve_head(*t);
-                    self.move_head_to(head, true);
+                    let ctx = self.motion_context();
+                    self.place_cursors(|buf, c| {
+                        let origin = ctx.caret(buf, c);
+                        let head = ctx.resolve_head(buf, origin, *t);
+                        Cursor::point(origin).put_cursor(
+                            buf,
+                            head,
+                            Movement::select(true),
+                            ctx.geom,
+                        )
+                    });
                 }
                 SelectionExtent::Span => {
-                    let geom = self.caret_geometry();
-                    let origin = self.insertion_point();
-                    let selection = resolve_selection(self.get_buffer(), origin, *t, geom);
-                    let selection =
-                        if self.edit_mode.rest_policy().is_block() || selection.is_empty() {
+                    let ctx = self.motion_context();
+                    self.place_cursors(|buf, c| {
+                        let origin = ctx.caret(buf, c);
+                        let selection = resolve_selection(buf, origin, *t, ctx.geom);
+                        if ctx.policy.is_block() || selection.is_empty() {
                             selection
+                        } else if selection.head() >= selection.anchor() {
+                            selection.move_head(prev_grapheme_boundary(buf, selection.head()))
                         } else {
-                            let buf = self.get_buffer();
-                            if selection.head() >= selection.anchor() {
-                                selection.move_head(prev_grapheme_boundary(buf, selection.head()))
-                            } else {
-                                Cursor::new(
-                                    prev_grapheme_boundary(buf, selection.anchor()),
-                                    selection.head(),
-                                )
-                            }
-                        };
-                    self.place(selection);
+                            Cursor::new(
+                                prev_grapheme_boundary(buf, selection.anchor()),
+                                selection.head(),
+                            )
+                        }
+                    });
                 }
             },
             EditCommand::SelectTextObject(t) => {
                 self.select_text_object(*t);
             }
             EditCommand::CollapseSelection(direction) => {
-                let cursor = self.line_buffer.cursor();
-                let pos = match direction {
-                    Direction::Backward => cursor.start(),
-                    Direction::Forward => cursor.end(),
-                };
-                self.place(Cursor::point(pos));
+                self.place_cursors(|_, c| {
+                    let pos = match direction {
+                        Direction::Backward => c.start(),
+                        Direction::Forward => c.end(),
+                    };
+                    Cursor::point(pos)
+                });
             }
             EditCommand::Cut {
                 target,
                 granularity,
             } => {
-                let sel = operator_span(
-                    self.get_buffer(),
-                    self.insertion_point(),
-                    *target,
-                    self.caret_geometry(),
-                );
-                self.operate(sel, OperatorVerb::Cut, *granularity);
+                let ctx = self.motion_context();
+                self.operate_cursors(OperatorVerb::Cut, *granularity, |buf, c| {
+                    Some(operator_span(buf, ctx.caret(buf, c), *target, ctx.geom))
+                });
             }
             EditCommand::Copy {
                 target,
                 granularity,
             } => {
-                let sel = operator_span(
-                    self.get_buffer(),
-                    self.insertion_point(),
-                    *target,
-                    self.caret_geometry(),
-                );
-                self.operate(sel, OperatorVerb::Copy, *granularity);
+                let ctx = self.motion_context();
+                self.operate_cursors(OperatorVerb::Copy, *granularity, |buf, c| {
+                    Some(operator_span(buf, ctx.caret(buf, c), *target, ctx.geom))
+                });
             }
             EditCommand::Change {
                 target,
                 granularity,
             } => {
-                let sel = operator_span(
-                    self.get_buffer(),
-                    self.insertion_point(),
-                    *target,
-                    self.caret_geometry(),
-                );
-                self.operate(sel, OperatorVerb::Change, *granularity);
+                let ctx = self.motion_context();
+                self.operate_cursors(OperatorVerb::Change, *granularity, |buf, c| {
+                    Some(operator_span(buf, ctx.caret(buf, c), *target, ctx.geom))
+                });
             }
             EditCommand::Erase(t) => {
-                let sel = operator_span(
-                    self.get_buffer(),
-                    self.insertion_point(),
-                    *t,
-                    self.caret_geometry(),
-                );
-                self.operate(sel, OperatorVerb::Erase, Granularity::CharWise);
+                let ctx = self.motion_context();
+                self.operate_cursors(OperatorVerb::Erase, Granularity::CharWise, |buf, c| {
+                    Some(operator_span(buf, ctx.caret(buf, c), *t, ctx.geom))
+                });
             }
             EditCommand::InsertChar(c) => self.insert_char(*c),
             EditCommand::Complete => {}
@@ -370,37 +449,26 @@ impl Editor {
             EditCommand::CopyLeftUntil(c) => self.copy_left_until_char(*c, false, true),
             EditCommand::CopyLeftBefore(c) => self.copy_left_until_char(*c, true, true),
             EditCommand::CopyCurrentLine => {
-                let range = self.line_buffer.current_line_range();
-                let copy_slice = &self.line_buffer.get_buffer()[range];
-                if !copy_slice.is_empty() {
-                    self.cut_buffer.set(copy_slice, Granularity::LineWise);
-                }
+                self.copy_ranges(Granularity::LineWise, |buf, c| {
+                    Some(line::line_range(buf, c.head()))
+                });
             }
             EditCommand::CopyLeft => {
-                let insertion_offset = self.line_buffer.insertion_point();
-                if insertion_offset > 0 {
-                    let left_index = self.line_buffer.grapheme_left_index();
-                    let copy_range = left_index..insertion_offset;
-                    self.cut_buffer.set(
-                        &self.line_buffer.get_buffer()[copy_range],
-                        Granularity::CharWise,
-                    );
-                }
+                let ctx = self.motion_context();
+                self.copy_ranges(Granularity::CharWise, |buf, c| {
+                    let pos = ctx.caret(buf, c);
+                    (pos > 0).then(|| prev_grapheme_boundary(buf, c.head())..pos)
+                });
             }
             EditCommand::CopyRight => {
-                let insertion_offset = self.line_buffer.insertion_point();
-                let right_index = self.line_buffer.grapheme_right_index();
-                if right_index > insertion_offset {
-                    let copy_range = insertion_offset..right_index;
-                    self.cut_buffer.set(
-                        &self.line_buffer.get_buffer()[copy_range],
-                        Granularity::CharWise,
-                    );
-                }
+                let ctx = self.motion_context();
+                self.copy_ranges(Granularity::CharWise, |buf, c| {
+                    let pos = ctx.caret(buf, c);
+                    let right = next_grapheme_boundary(buf, c.head());
+                    (right > pos).then_some(pos..right)
+                });
             }
-            EditCommand::SwapCursorAndAnchor => self
-                .line_buffer
-                .set_cursor(self.line_buffer.cursor().flip()),
+            EditCommand::SwapCursorAndAnchor => self.line_buffer.map_cursors(|_, c| c.flip()),
             #[cfg(feature = "system_clipboard")]
             EditCommand::CutSelectionSystem => self.cut_selection_to_system(),
             #[cfg(feature = "system_clipboard")]
@@ -414,9 +482,43 @@ impl Editor {
             EditCommand::AddTextObject { text_object } => self.add_text_object(*text_object),
             EditCommand::RemoveTextObject { text_object } => self.remove_text_object(*text_object),
             EditCommand::ReplaceTextObject { old, new } => self.replace_text_object(*old, *new),
+            #[cfg(feature = "multicursor")]
+            EditCommand::CopyCursorToLine(direction) => self.copy_cursor_to_line(*direction),
+            #[cfg(feature = "multicursor")]
+            EditCommand::KeepPrimaryCursor => self.keep_primary_cursor(),
+            #[cfg(feature = "multicursor")]
+            EditCommand::RemovePrimaryCursor => self.remove_primary_cursor(),
+            #[cfg(feature = "multicursor")]
+            EditCommand::RotatePrimaryCursor(direction) => self.rotate_primary_cursor(*direction),
+            #[cfg(feature = "multicursor")]
+            EditCommand::SplitSelectionOnNewlines => self.split_selection_on_newlines(),
+            #[cfg(feature = "multicursor")]
+            EditCommand::TrimSelectionWhitespace => self.trim_selection_whitespace(),
+            #[cfg(feature = "multicursor")]
+            EditCommand::RotateSelectionContents(direction) => {
+                status = self.rotate_selection_contents(*direction);
+            }
+            #[cfg(feature = "multicursor")]
+            EditCommand::SelectMatches(pattern) => self.select_matches(pattern),
+            #[cfg(feature = "multicursor")]
+            EditCommand::SplitSelections(pattern) => self.split_selections(pattern),
+            #[cfg(feature = "multicursor")]
+            EditCommand::FilterSelections { pattern, keep } => {
+                self.filter_selections(pattern, *keep)
+            }
         }
         let leaves_selection = matches!(command.edit_type(), EditType::MoveCursor { select: true })
             || matches!(command, EditCommand::PasteAtSelectionEdge { .. })
+            || {
+                #[cfg(feature = "multicursor")]
+                {
+                    matches!(command, EditCommand::RotateSelectionContents(_))
+                }
+                #[cfg(not(feature = "multicursor"))]
+                {
+                    false
+                }
+            }
             || (matches!(
                 command,
                 EditCommand::CopySelection
@@ -438,8 +540,12 @@ impl Editor {
 
         self.commit_cursor();
 
+        if status == EditCommandStatus::Inapplicable {
+            return EditCommandStatus::Inapplicable;
+        }
+
         if matches!(command.edit_type(), EditType::MoveCursor { .. })
-            && self.line_buffer.cursor() == initial_cursor
+            && *self.line_buffer.cursors() == initial_cursors
         {
             return EditCommandStatus::Inapplicable;
         }
@@ -464,79 +570,157 @@ impl Editor {
     }
 
     pub(crate) fn clear_selection(&mut self) {
-        // Collapse to the caret (the visible position), not merely drop the
-        // anchor: under `Block` the stored head sits on the far edge, so dropping
-        // the anchor alone would strand the cursor one grapheme past where it
-        // shows. Collapsing to `point(caret)` keeps it put; the commit boundary
-        // re-widens it under the active policy. The caret is the editor's
-        // policy-aware one: `LineBuffer::collapse_to_caret` always reads block
-        // geometry, which under a bar steps a forward head back a grapheme.
-        let caret = self.insertion_point();
-        self.line_buffer.set_cursor(Cursor::point(caret));
+        // Collapse every cursor to its caret (the visible position), not merely
+        // drop the anchor: under `Block` the stored head sits on the far edge,
+        // so dropping the anchor alone would strand the cursor one grapheme past
+        // where it shows. Collapsing to `point(caret)` keeps it put; the commit
+        // boundary re-widens it under the active policy. The caret is the
+        // editor's policy-aware one: `LineBuffer::collapse_to_caret` always
+        // reads block geometry, which under a bar steps a forward head back a
+        // grapheme.
+        let ctx = self.motion_context();
+        self.line_buffer
+            .map_cursors(|buf, c| Cursor::point(ctx.caret(buf, c)));
     }
 
-    fn operate(&mut self, selection: Cursor, verb: OperatorVerb, granularity: Granularity) {
-        // `register` is the span the cut buffer keeps; `delete` is the span that
-        // leaves the buffer. They coincide except for a linewise Cut/Copy of the
-        // *last* line: the deletion eats the preceding terminator so no blank line
-        // is stranded, but the register must hold only the line's content —
-        // otherwise a later linewise paste re-introduces that newline as a
-        // spurious leading blank line.
-        let (register, delete) = match granularity {
-            Granularity::CharWise => {
-                let r = selection.start()..selection.end();
-                (r.clone(), r)
-            }
-            Granularity::LineWise => {
-                let buf = self.get_buffer();
-                let s = line::start_of_line(buf, selection.start());
-                match verb {
-                    // Change keeps the line terminators: only the lines'
-                    // content is consumed, so one blank line remains for the
-                    // re-entered insert mode. Register and deletion coincide.
-                    OperatorVerb::Change => {
-                        let r = s..line::end_of_line(buf, selection.end());
-                        (r.clone(), r)
-                    }
-                    // Cut/Copy/Erase consume whole lines including the trailing
-                    // `\n`. On the last line (no trailing `\n`) the *deletion*
-                    // eats the whole preceding terminator instead so no stray
-                    // blank line is left — 2 bytes for a `\r\n`, so the `\r` is
-                    // not orphaned (e.g. a CRLF history entry "ab\r\ncd" + `dd`
-                    // → "ab"; the buffer can carry CR, see `LineBuffer`'s
-                    // line-ending contract). The *register* keeps just `s..e` so
-                    // a later linewise paste does not gain a leading blank line.
-                    _ => {
-                        let e = line::start_of_next_line(buf, selection.end()).unwrap_or(buf.len());
-                        let delete_start = if e == buf.len() && s > 0 {
-                            if buf[..s].ends_with("\r\n") {
-                                s - 2
+    /// Compute per-cursor `(register_range, delete_range)` spans and apply
+    /// `verb` atomically across all cursors.
+    fn operate_cursors(
+        &mut self,
+        verb: OperatorVerb,
+        granularity: Granularity,
+        mut make_selection: impl FnMut(&str, Cursor) -> Option<Cursor>,
+    ) {
+        self.operate_ranges(verb, granularity, |buf, c| {
+            let selection = make_selection(buf, c)?;
+            // `register` is the span the cut buffer keeps; `delete` is the span
+            // that leaves the buffer. They coincide except for a linewise
+            // Cut/Copy of the *last* line: the deletion eats the preceding
+            // terminator so no blank line is stranded, but the register must
+            // hold only the line's content — otherwise a later linewise paste
+            // re-introduces that newline as a spurious leading blank line.
+            let pair = match granularity {
+                Granularity::CharWise => {
+                    let r = selection.start()..selection.end().min(buf.len());
+                    (r.clone(), r)
+                }
+                Granularity::LineWise => {
+                    let s = line::start_of_line(buf, selection.start());
+                    match verb {
+                        // Change keeps the line terminators: only the lines'
+                        // content is consumed, so one blank line remains for
+                        // the re-entered insert mode. Register and deletion
+                        // coincide.
+                        OperatorVerb::Change => {
+                            let r = s..line::end_of_line(buf, selection.end());
+                            (r.clone(), r)
+                        }
+                        // Cut/Copy/Erase consume whole lines including the
+                        // trailing `\n`. On the last line (no trailing `\n`)
+                        // the *deletion* eats the whole preceding terminator
+                        // instead so no stray blank line is left — 2 bytes for
+                        // a `\r\n`, so the `\r` is not orphaned. The *register*
+                        // keeps just `s..e` so a later linewise paste does not
+                        // gain a leading blank line.
+                        _ => {
+                            let e =
+                                line::start_of_next_line(buf, selection.end()).unwrap_or(buf.len());
+                            let delete_start = if e == buf.len() && s > 0 {
+                                if buf[..s].ends_with("\r\n") {
+                                    s - 2
+                                } else {
+                                    s - 1
+                                }
                             } else {
-                                s - 1
-                            }
+                                s
+                            };
+                            (s..e, delete_start..e)
+                        }
+                    }
+                }
+            };
+            Some(pair)
+        });
+    }
+
+    /// Low-level multi-cursor operator engine taking explicit
+    /// `(register_range, delete_range)` pairs per cursor.
+    fn operate_ranges(
+        &mut self,
+        verb: OperatorVerb,
+        granularity: Granularity,
+        mut make_ranges: impl FnMut(&str, Cursor) -> Option<(Range<usize>, Range<usize>)>,
+    ) {
+        let (ops, entries): (Vec<Option<Range<usize>>>, Vec<String>) = {
+            let buf = self.line_buffer.get_buffer();
+            let cursors = self.line_buffer.cursors().cursors();
+            let mut ops = Vec::with_capacity(cursors.len());
+            let mut entries = Vec::with_capacity(cursors.len());
+            for &c in cursors {
+                match make_ranges(buf, c) {
+                    Some((reg, del)) => {
+                        let slice = if reg.start < reg.end {
+                            buf[reg].to_owned()
                         } else {
-                            s
+                            String::new()
                         };
-                        (s..e, delete_start..e)
+                        entries.push(slice);
+                        ops.push(Some(del));
+                    }
+                    None => {
+                        entries.push(String::new());
+                        ops.push(None);
                     }
                 }
             }
+            (ops, entries)
         };
 
-        match verb {
-            OperatorVerb::Cut => {
-                self.copy_range_with(register, granularity);
-                self.line_buffer.clear_range_safe(delete.clone());
-                self.line_buffer.set_insertion_point(delete.start);
-            }
-            // Change's register and deletion coincide, so one range suffices.
-            OperatorVerb::Change => self.cut_range_with(delete, granularity),
-            OperatorVerb::Copy => self.copy_range_with(register, granularity),
-            OperatorVerb::Erase => {
-                self.line_buffer.clear_range_safe(delete.clone());
-                self.line_buffer.set_insertion_point(delete.start);
-            }
+        if matches!(
+            verb,
+            OperatorVerb::Cut | OperatorVerb::Change | OperatorVerb::Copy
+        ) {
+            write_clipboard_entries(self.cut_buffer.deref_mut(), entries, granularity);
         }
+
+        if matches!(
+            verb,
+            OperatorVerb::Cut | OperatorVerb::Change | OperatorVerb::Erase
+        ) {
+            let mut ops = ops;
+            if ops.len() > 1 {
+                merge_overlapping_delete_ops(&mut ops, self.line_buffer.cursors().cursors());
+            }
+            self.line_buffer
+                .edit_cursors_indexed(OverlapPolicy::Coalesce, |i, _, c| match &ops[i] {
+                    Some(del) if del.start <= del.end => Edit::delete(del.clone()),
+                    _ => Edit::noop(c.head()),
+                });
+        }
+    }
+
+    /// Cut one explicit range per cursor into `cut_buffer` with `granularity`.
+    fn cut_ranges(
+        &mut self,
+        granularity: Granularity,
+        mut make_range: impl FnMut(&str, Cursor) -> Option<Range<usize>>,
+    ) {
+        self.operate_ranges(OperatorVerb::Cut, granularity, |buf, c| {
+            let r = make_range(buf, c)?;
+            Some((r.clone(), r))
+        });
+    }
+
+    /// Copy one explicit range per cursor into `cut_buffer` with `granularity`.
+    fn copy_ranges(
+        &mut self,
+        granularity: Granularity,
+        mut make_range: impl FnMut(&str, Cursor) -> Option<Range<usize>>,
+    ) {
+        self.operate_ranges(OperatorVerb::Copy, granularity, |buf, c| {
+            let r = make_range(buf, c)?;
+            Some((r.clone(), r))
+        });
     }
 
     /// Plant or clear a selection anchor explicitly — retained only for test
@@ -599,18 +783,15 @@ impl Editor {
         self.edit_mode = mode;
     }
 
-    /// Normalize the cursor at the single commit boundary: clamp + grapheme-snap
+    /// Normalize all cursors at the single commit boundary: clamp + grapheme-snap
     /// (universal), then apply the active mode's [`RestPolicy`]. Total and
     /// idempotent, so it is safe to call after any state change — including ones
     /// that move the cursor outside the command path (e.g. history navigation),
     /// which must still settle a vi-normal caret off the line end.
     pub(crate) fn commit_cursor(&mut self) {
-        let committed = commit(
-            self.line_buffer.get_buffer(),
-            self.line_buffer.cursor(),
-            self.edit_mode.rest_policy(),
-        );
-        self.line_buffer.set_cursor(committed);
+        let policy = self.edit_mode.rest_policy();
+        self.line_buffer
+            .map_cursors(|buf, c| commit(buf, c, policy));
         self.policy_unsettled = false;
     }
 
@@ -622,77 +803,12 @@ impl Editor {
         self.line_buffer.move_head(position, select);
     }
 
-    /// Resolve a motion target to the byte the caret should land on.
-    ///
-    /// The origin is always the visible caret (Helix `move_horizontally` does the
-    /// same: `range.cursor()` is the origin for both Move and Extend). The
-    /// returned target is fed to [`Cursor::put_cursor`], which places the head and
-    /// flips the anchor as needed — so there is no head-vs-caret origin split.
-    fn resolve_head(&self, target: MotionTarget) -> usize {
-        let buf = self.line_buffer.get_buffer();
-        // Origin is the visible cursor position — `insertion_point()` already
-        // resolves that per policy (head for Between, caret for Block).
-        let origin = self.insertion_point();
-        let head = resolve_motion(buf, origin, target, self.caret_geometry()).head;
-        // Only a block-caret grapheme step needs a line policy at the edges; every
-        // other target's line-crossing is already fixed by `resolve_motion`, and a
-        // bar caret (`Between`) moves freely across the terminator either way.
-        // `BlockOverNewline` opts out: the terminator is a cell it may rest on, so
-        // the raw step is already the landing and clamping or skipping would put
-        // the newline out of reach.
-        if let MotionTarget::Grapheme(direction) = target {
-            if self.caret_geometry() == CaretGeometry::Block
-                && !self.edit_mode.rest_policy().covers_terminator()
-            {
-                return self.grapheme_line_policy(buf, origin, head, direction);
-            }
-        }
-        head
-    }
-
-    /// The block-caret line policy for one grapheme step (`h`/`l` in vi
-    /// normal/visual): per [`cross_line_cursor`](Self::cross_line_cursor), either
-    /// clamp the landing to the current line, or cross the terminator onto a real
-    /// cell on the adjacent line. `origin` is the step's start, `head` its raw
-    /// one-grapheme landing.
-    ///
-    /// This is a *movement-landing* transform only. Operator spans (`d`/`c`/`y`)
-    /// deliberately bypass it — they resolve straight through `resolve_motion` and
-    /// delete the literal grapheme range, which must not skip the `\n` (e.g. `dl`
-    /// deletes the char under the caret, never the line break). So the flag steers
-    /// where the caret *rests*, not how far an operator reaches.
-    fn grapheme_line_policy(
-        &self,
-        buf: &str,
-        origin: usize,
-        head: usize,
-        direction: Direction,
-    ) -> usize {
-        if !self.cross_line_cursor {
-            // vim-strict: the caret may not leave the current line.
-            return match direction {
-                Direction::Backward => head.max(line::start_of_line(buf, origin)),
-                Direction::Forward => head.min(line::end_of_line(buf, origin)),
-            };
-        }
-        // Cross the terminator so the caret lands on a real cell, not the `\n`.
-        // Forward: skip onto the next line's first grapheme. Backward: step once
-        // more onto the previous line's last grapheme — unless that line is *also*
-        // a terminator (an empty line), where column 0 is the only cell.
-        let is_terminator = |pos: usize| buf[pos..].starts_with(['\r', '\n']);
-        if !is_terminator(head) {
-            return head;
-        }
-        match direction {
-            Direction::Forward => next_grapheme_boundary(buf, head),
-            Direction::Backward => {
-                let back = prev_grapheme_boundary(buf, head);
-                if is_terminator(back) {
-                    head // previous line is empty — rest on its column 0
-                } else {
-                    back
-                }
-            }
+    /// Snapshot of the editor's current motion/caret configuration.
+    fn motion_context(&self) -> MotionContext {
+        MotionContext {
+            geom: self.caret_geometry(),
+            policy: self.edit_mode.rest_policy(),
+            cross_line_cursor: self.cross_line_cursor,
         }
     }
 
@@ -710,36 +826,24 @@ impl Editor {
         }
     }
 
-    /// Place the caret on the grapheme at `target` via [`Cursor::put_cursor`]
-    /// (Helix's central op), collapsing the selection unless `select` keeps the
-    /// anchor, then normalize at the commit boundary (RestPolicy snap and
-    /// selection bookkeeping). The per-mode geometry (inclusive block vs
-    /// exclusive bar) rides on [`caret_geometry`](Self::caret_geometry), so
-    /// inclusivity is carried by the range itself — there is no
-    /// `selection_inclusive` side-channel to maintain.
-    ///
-    /// The sink for [`CoverLanding`](SelectionExtent::CoverLanding) placement:
-    /// every `Move`, and every `Extend` under that extent, funnels here after
-    /// its target is resolved via [`resolve_motion`]. [`SelectionExtent::Span`]
-    /// extension goes around it through [`Cursor::extend_span`].
+    /// Place every cursor's caret on the grapheme at `target` via
+    /// [`Cursor::put_cursor`] (Helix's central op), collapsing the selection
+    /// unless `select` keeps the anchor, then normalize at the commit boundary.
     fn move_head_to(&mut self, target: usize, select: bool) {
-        let next = self.line_buffer.cursor().put_cursor(
-            self.line_buffer.get_buffer(),
-            target,
-            Movement::select(select),
-            self.caret_geometry(),
-        );
-        self.place(next);
+        let geom = self.caret_geometry();
+        self.place_cursors(|buf, c| c.put_cursor(buf, target, Movement::select(select), geom));
+    }
+
+    /// Map every cursor in the cursor set and normalize at the commit boundary —
+    /// the shared tail of every placement strategy.
+    fn place_cursors(&mut self, f: impl FnMut(&str, Cursor) -> Cursor) {
+        self.line_buffer.map_cursors(f);
+        self.commit_cursor();
     }
 
     /// Install an already-placed [`Cursor`] and normalize it at the commit
-    /// boundary — the shared tail of every placement strategy ([`put_cursor`]'s
-    /// `CoverLanding` via [`move_head_to`](Self::move_head_to), [`extend_span`]'s
-    /// `Span`). The strategy decides *where* the caret goes; `place` is *how* it
-    /// lands: `set_cursor` then [`commit_cursor`](Self::commit_cursor).
-    ///
-    /// [`put_cursor`]: Cursor::put_cursor
-    /// [`extend_span`]: Cursor::extend_span
+    /// boundary.
+    #[allow(dead_code)]
     fn place(&mut self, next: Cursor) {
         self.line_buffer.set_cursor(next);
         self.commit_cursor();
@@ -751,14 +855,18 @@ impl Editor {
         self.edit_mode.selection_extent()
     }
 
-    /// Lower a [`MotionTarget`] onto the cursor (the `Move`/`Extend` path):
-    /// resolve the head per the active policy, then place it — collapsing the
+    /// Lower a [`MotionTarget`] onto every cursor (the `Move`/`Extend` path):
+    /// resolve each head per the active policy, then place it — collapsing the
     /// selection unless `select` keeps the anchor. The shared sink the legacy
     /// `MoveWord*` sugar funnels through, so they behave identically to an
     /// equivalent `Move`/`Extend` command.
     fn apply_move(&mut self, target: MotionTarget, select: bool) {
-        let head = self.resolve_head(target);
-        self.move_head_to(head, select);
+        let ctx = self.motion_context();
+        self.place_cursors(|buf, c| {
+            let origin = ctx.caret(buf, c);
+            let head = ctx.resolve_head(buf, origin, target);
+            c.put_cursor(buf, head, Movement::select(select), ctx.geom)
+        });
     }
 
     /// Lower an operator over a [`MotionTarget`] onto the buffer (the
@@ -767,25 +875,30 @@ impl Editor {
     /// already encodes inclusivity, so the consumed range matches the old
     /// hand-built `insertion_point..*_index` ranges.
     fn apply_operator(&mut self, target: MotionTarget, verb: OperatorVerb) {
-        let sel = operator_span(
-            self.get_buffer(),
-            self.insertion_point(),
-            target,
-            self.caret_geometry(),
-        );
-        self.operate(sel, verb, Granularity::CharWise);
+        let ctx = self.motion_context();
+        self.operate_cursors(verb, Granularity::CharWise, |buf, c| {
+            Some(operator_span(buf, ctx.caret(buf, c), target, ctx.geom))
+        });
     }
 
     pub(crate) fn move_line_up(&mut self, select: bool) {
-        if let Some(target) = self.line_buffer.line_up_target() {
-            self.move_head_to(target, select);
-        }
+        let ctx = self.motion_context();
+        self.place_cursors(
+            |buf, c| match line::line_up_target(buf, ctx.caret(buf, c)) {
+                Some(target) => c.put_cursor(buf, target, Movement::select(select), ctx.geom),
+                None => c,
+            },
+        );
     }
 
     pub(crate) fn move_line_down(&mut self, select: bool) {
-        if let Some(target) = self.line_buffer.line_down_target() {
-            self.move_head_to(target, select);
-        }
+        let ctx = self.motion_context();
+        self.place_cursors(
+            |buf, c| match line::line_down_target(buf, ctx.caret(buf, c)) {
+                Some(target) => c.put_cursor(buf, target, Movement::select(select), ctx.geom),
+                None => c,
+            },
+        );
     }
 
     /// Get the text of the current [`LineBuffer`]
@@ -817,12 +930,8 @@ impl Editor {
         // cursor sits at the head; a `Block` cursor sits at the caret (its left
         // edge). This is the one place that distinction lives — motions, edits
         // and callers all read it from here.
-        let cursor = self.line_buffer.cursor();
-        if self.edit_mode.rest_policy() == RestPolicy::Between {
-            cursor.head()
-        } else {
-            cursor.caret(self.line_buffer.get_buffer())
-        }
+        self.motion_context()
+            .caret(self.line_buffer.get_buffer(), self.line_buffer.cursor())
     }
 
     /// Where completion treats the cursor: the *end* of the word under it.
@@ -923,20 +1032,32 @@ impl Editor {
         // `set_insertion_point` would keep that anchor. The append then runs
         // through `insert_str`'s `delete_selection` and eats the covered
         // grapheme -- accepting the hint "-add" on "ssh" gave "ss-add".
-        self.line_buffer
-            .set_cursor(Cursor::point(self.line_buffer.len()));
+        let end = self.line_buffer.len();
+        self.line_buffer.map_cursors(|_, _| Cursor::point(end));
     }
 
     pub(crate) fn move_to_line_start(&mut self, select: bool) {
-        self.move_head_to(self.line_buffer.line_start_index(), select);
+        let geom = self.caret_geometry();
+        self.place_cursors(|buf, c| {
+            let target = line::start_of_line(buf, c.head());
+            c.put_cursor(buf, target, Movement::select(select), geom)
+        });
     }
 
     pub(crate) fn move_to_line_non_blank_start(&mut self, select: bool) {
-        self.move_head_to(self.line_buffer.line_non_blank_start_index(), select);
+        let geom = self.caret_geometry();
+        self.place_cursors(|buf, c| {
+            let target = line::non_blank_start_or_eol(buf, c.head());
+            c.put_cursor(buf, target, Movement::select(select), geom)
+        });
     }
 
     pub(crate) fn move_to_line_end(&mut self, select: bool) {
-        self.move_head_to(self.line_buffer.find_current_line_end(), select);
+        let geom = self.caret_geometry();
+        self.place_cursors(|buf, c| {
+            let target = line::end_of_line(buf, c.head());
+            c.put_cursor(buf, target, Movement::select(select), geom)
+        });
     }
 
     fn undo(&mut self) {
@@ -968,122 +1089,114 @@ impl Editor {
     // `core_editor::line`, not here.
 
     fn cut_current_line(&mut self) {
-        let deletion_range = self.line_buffer.current_line_range();
-
-        let cut_slice = &self.line_buffer.get_buffer()[deletion_range.clone()];
-        if !cut_slice.is_empty() {
-            self.cut_buffer.set(cut_slice, Granularity::LineWise);
-            self.line_buffer.set_insertion_point(deletion_range.start);
-            self.line_buffer.clear_range(deletion_range);
-        }
+        self.cut_ranges(Granularity::LineWise, |buf, c| {
+            let r = line::line_range(buf, c.head());
+            (!r.is_empty()).then_some(r)
+        });
     }
 
     fn cut_from_start(&mut self) {
-        let insertion_offset = self.line_buffer.insertion_point();
-        if insertion_offset > 0 {
-            self.cut_buffer.set(
-                &self.line_buffer.get_buffer()[..insertion_offset],
-                Granularity::CharWise,
-            );
-            self.line_buffer.clear_to_insertion_point();
-        }
+        let ctx = self.motion_context();
+        self.cut_ranges(Granularity::CharWise, |buf, c| {
+            let pos = ctx.caret(buf, c);
+            (pos > 0).then_some(0..pos)
+        });
     }
 
     fn cut_from_start_linewise(&mut self, leave_blank_line: bool) {
-        let insertion_offset = self.line_buffer.insertion_point();
-        let end_offset = self.line_buffer.get_buffer()[insertion_offset..]
-            .find('\n')
-            .map_or(self.line_buffer.len(), |offset| {
-                // When leave_blank_line is true, we do **not** add 1 to the offset
-                // So there will remain an empty line after the operation
-                if leave_blank_line {
-                    insertion_offset + offset
-                } else {
-                    insertion_offset + offset + 1
-                }
-            });
-        if end_offset > 0 {
-            self.cut_buffer.set(
-                &self.line_buffer.get_buffer()[..end_offset],
-                Granularity::LineWise,
-            );
-            self.line_buffer.clear_range(..end_offset);
-            self.line_buffer.move_to_start();
-        }
+        let ctx = self.motion_context();
+        self.cut_ranges(Granularity::LineWise, |buf, c| {
+            let insertion_offset = ctx.caret(buf, c);
+            let end_offset = buf[insertion_offset..]
+                .find('\n')
+                .map_or(buf.len(), |offset| {
+                    // When leave_blank_line is true, we do **not** add 1 to the offset
+                    // So there will remain an empty line after the operation
+                    if leave_blank_line {
+                        insertion_offset + offset
+                    } else {
+                        insertion_offset + offset + 1
+                    }
+                });
+            (end_offset > 0).then_some(0..end_offset)
+        });
     }
 
     fn cut_from_line_start(&mut self) {
-        let previous_offset = self.line_buffer.insertion_point();
-        self.line_buffer.move_to_line_start();
-        let deletion_range = self.line_buffer.insertion_point()..previous_offset;
-        let cut_slice = &self.line_buffer.get_buffer()[deletion_range.clone()];
-        if !cut_slice.is_empty() {
-            self.cut_buffer.set(cut_slice, Granularity::CharWise);
-            self.line_buffer.clear_range(deletion_range);
-        }
+        let ctx = self.motion_context();
+        self.cut_ranges(Granularity::CharWise, |buf, c| {
+            let pos = ctx.caret(buf, c);
+            let start = line::start_of_line(buf, c.head());
+            (start < pos).then_some(start..pos)
+        });
     }
 
     fn cut_from_line_non_blank_start(&mut self) {
-        let cursor_pos = self.line_buffer.insertion_point();
-        self.line_buffer.move_to_line_non_blank_start();
-        let other_pos = self.line_buffer.insertion_point();
-        let deletion_range = min(cursor_pos, other_pos)..max(cursor_pos, other_pos);
-        self.cut_range(deletion_range);
+        let ctx = self.motion_context();
+        self.cut_ranges(Granularity::CharWise, |buf, c| {
+            let pos = ctx.caret(buf, c);
+            let other = line::non_blank_start_or_eol(buf, c.head());
+            Some(min(pos, other)..max(pos, other))
+        });
     }
 
     fn cut_from_end(&mut self) {
-        let cut_slice = &self.line_buffer.get_buffer()[self.line_buffer.insertion_point()..];
-        if !cut_slice.is_empty() {
-            self.cut_buffer.set(cut_slice, Granularity::CharWise);
-            self.line_buffer.clear_to_end();
-        }
+        let ctx = self.motion_context();
+        self.cut_ranges(Granularity::CharWise, |buf, c| {
+            let pos = ctx.caret(buf, c);
+            (pos < buf.len()).then_some(pos..buf.len())
+        });
     }
 
     fn cut_from_end_linewise(&mut self, leave_blank_line: bool) {
-        let buf = self.line_buffer.get_buffer();
-        let len = buf.len();
-        let nl = buf[..self.line_buffer.insertion_point()].rfind('\n');
-        // The register keeps content from the line start only (no leading
-        // terminator) so a later linewise paste gains no blank line. The
-        // deletion eats the preceding terminator when not leaving a blank line —
-        // the whole `\r\n` for CRLF (see `LineBuffer`'s line-ending contract).
-        // Same register/delete split as `operate`.
-        let register_start = nl.map_or(0, |offset| offset + 1);
-        let delete_start = nl.map_or(0, |offset| {
-            if leave_blank_line {
-                offset + 1
-            } else if buf[..offset].ends_with('\r') {
-                offset - 1
-            } else {
-                offset
-            }
+        let ctx = self.motion_context();
+        self.operate_ranges(OperatorVerb::Cut, Granularity::LineWise, |buf, c| {
+            let len = buf.len();
+            let nl = buf[..ctx.caret(buf, c)].rfind('\n');
+            // The register keeps content from the line start only (no leading
+            // terminator) so a later linewise paste gains no blank line. The
+            // deletion eats the preceding terminator when not leaving a blank
+            // line — the whole `\r\n` for CRLF (see `LineBuffer`'s line-ending
+            // contract). Same register/delete split as `operate_cursors`.
+            let register_start = nl.map_or(0, |offset| offset + 1);
+            let delete_start = nl.map_or(0, |offset| {
+                if leave_blank_line {
+                    offset + 1
+                } else if buf[..offset].ends_with('\r') {
+                    offset - 1
+                } else {
+                    offset
+                }
+            });
+            (delete_start < len).then_some((register_start..len, delete_start..len))
         });
-
-        if delete_start < len {
-            let register_slice = &self.line_buffer.get_buffer()[register_start..];
-            if !register_slice.is_empty() {
-                self.cut_buffer.set(register_slice, Granularity::LineWise);
-            }
-            self.line_buffer.set_insertion_point(delete_start);
-            self.line_buffer.clear_to_end();
-        }
     }
 
     fn cut_to_line_end(&mut self) {
-        let cut_slice = &self.line_buffer.get_buffer()
-            [self.line_buffer.insertion_point()..self.line_buffer.find_current_line_end()];
-        if !cut_slice.is_empty() {
-            self.cut_buffer.set(cut_slice, Granularity::CharWise);
-            self.line_buffer.clear_to_line_end();
-        }
+        let ctx = self.motion_context();
+        self.cut_ranges(Granularity::CharWise, |buf, c| {
+            let pos = ctx.caret(buf, c);
+            let eol = line::end_of_line(buf, c.head());
+            (pos < eol).then_some(pos..eol)
+        });
     }
 
     fn kill_line(&mut self) {
-        if self.line_buffer.insertion_point() == self.line_buffer.find_current_line_end() {
-            self.cut_char()
-        } else {
-            self.cut_to_line_end()
-        }
+        let ctx = self.motion_context();
+        self.cut_ranges(Granularity::CharWise, |buf, c| {
+            let pos = ctx.caret(buf, c);
+            let eol = line::end_of_line(buf, c.head());
+            if pos == eol {
+                if !c.is_empty() {
+                    Some(c.to_range())
+                } else {
+                    let next = next_grapheme_boundary(buf, c.head());
+                    (pos < next).then_some(pos..next)
+                }
+            } else {
+                Some(pos..eol)
+            }
+        });
     }
 
     fn cut_word_left(&mut self) {
@@ -1132,32 +1245,34 @@ impl Editor {
     }
 
     fn cut_char(&mut self) {
-        if self.line_buffer.selection_anchor().is_some() {
-            self.cut_selection_to_cut_buffer(Granularity::CharWise);
-        } else {
-            let insertion_offset = self.line_buffer.insertion_point();
-            let next_char = self.line_buffer.grapheme_right_index();
-            self.cut_range(insertion_offset..next_char);
-        }
+        let ctx = self.motion_context();
+        self.cut_ranges(Granularity::CharWise, |buf, c| {
+            if !c.is_empty() {
+                Some(c.to_range())
+            } else {
+                let pos = ctx.caret(buf, c);
+                let next = next_grapheme_boundary(buf, c.head());
+                Some(pos..next)
+            }
+        });
     }
 
     fn paste_at_selection_edge(&mut self, direction: Direction, count: usize) {
-        let at = match direction {
-            Direction::Forward => self.line_buffer.cursor().end(),
-            Direction::Backward => self.line_buffer.cursor().start(),
-        };
-
-        match self.cut_buffer.get() {
-            (content, Granularity::CharWise) if !content.is_empty() => {
-                let to_paste = content.repeat(count);
-                self.line_buffer.set_cursor(Cursor::point(at));
-                self.line_buffer.insert_str(&to_paste);
-                self.line_buffer
-                    .set_cursor(Cursor::new(at, at + to_paste.len()));
-            }
-            // no consumer for linewise paste yet
-            _ => (),
+        let cursor_count = self.line_buffer.cursors().len();
+        let (entries, granularity) =
+            resolve_clipboard_entries(self.cut_buffer.deref_mut(), cursor_count);
+        if granularity != Granularity::CharWise || entries.iter().all(String::is_empty) {
+            return;
         }
+        let to_paste: Vec<String> = entries.into_iter().map(|e| e.repeat(count)).collect();
+        self.line_buffer
+            .edit_cursors_indexed(OverlapPolicy::Coalesce, |i, _, c| {
+                let at = match direction {
+                    Direction::Forward => c.end(),
+                    Direction::Backward => c.start(),
+                };
+                Edit::replace(at..at, to_paste[i].as_str(), PostEditCursor::Select)
+            });
     }
 
     fn move_right_until_char(
@@ -1167,22 +1282,23 @@ impl Editor {
         current_line: bool,
         select: bool,
     ) {
-        // Route through `move_head_to` so a selecting search opens the selection
-        // via `put_cursor`; the old `update_selection_anchor` + raw `set_head`
-        // path dropped the anchor when starting a selection from a point.
-        let Some(found) = self.line_buffer.find_char_right(c, current_line) else {
-            // Miss: no movement; only settle the selection per `select`.
-            if !select {
-                self.clear_selection();
-            }
-            return;
-        };
-        let target = if before_char {
-            self.line_buffer.grapheme_left_index_from_pos(found)
-        } else {
-            found
-        };
-        self.move_head_to(target, select);
+        let ctx = self.motion_context();
+        self.place_cursors(|buf, cursor| {
+            let Some(found) = find_char_right_at(buf, cursor.head(), c, current_line) else {
+                // Miss: no movement; only settle the selection per `select`.
+                return if select {
+                    cursor
+                } else {
+                    Cursor::point(ctx.caret(buf, cursor))
+                };
+            };
+            let target = if before_char {
+                prev_grapheme_boundary(buf, found)
+            } else {
+                found
+            };
+            cursor.put_cursor(buf, target, Movement::select(select), ctx.geom)
+        });
     }
 
     fn move_left_until_char(
@@ -1192,115 +1308,109 @@ impl Editor {
         current_line: bool,
         select: bool,
     ) {
-        // See `move_right_until_char`.
-        let Some(found) = self.line_buffer.find_char_left(c, current_line) else {
-            if !select {
-                self.clear_selection();
-            }
-            return;
-        };
-        let target = if before_char {
-            found + c.len_utf8()
-        } else {
-            found
-        };
-        self.move_head_to(target, select);
+        let ctx = self.motion_context();
+        self.place_cursors(|buf, cursor| {
+            let Some(found) = find_char_left_at(buf, cursor, c, current_line) else {
+                return if select {
+                    cursor
+                } else {
+                    Cursor::point(ctx.caret(buf, cursor))
+                };
+            };
+            let target = if before_char {
+                found + c.len_utf8()
+            } else {
+                found
+            };
+            cursor.put_cursor(buf, target, Movement::select(select), ctx.geom)
+        });
     }
 
     fn cut_right_until_char(&mut self, c: char, before_char: bool, current_line: bool) {
-        if let Some(index) = self.line_buffer.find_char_right(c, current_line) {
-            // Saving the section of the string that will be deleted to be
-            // stored into the buffer
+        let ctx = self.motion_context();
+        self.cut_ranges(Granularity::CharWise, |buf, cursor| {
+            let index = find_char_right_at(buf, cursor.head(), c, current_line)?;
             let extra = if before_char { 0 } else { c.len_utf8() };
-            let cut_slice =
-                &self.line_buffer.get_buffer()[self.line_buffer.insertion_point()..index + extra];
-
-            if !cut_slice.is_empty() {
-                self.cut_buffer.set(cut_slice, Granularity::CharWise);
-
-                if before_char {
-                    self.line_buffer.delete_right_before_char(c, current_line);
-                } else {
-                    self.line_buffer.delete_right_until_char(c, current_line);
-                }
-            }
-        }
+            let start = ctx.caret(buf, cursor);
+            let end = index + extra;
+            (start < end).then_some(start..end)
+        });
     }
 
     fn cut_left_until_char(&mut self, c: char, before_char: bool, current_line: bool) {
-        if let Some(index) = self.line_buffer.find_char_left(c, current_line) {
-            // Saving the section of the string that will be deleted to be
-            // stored into the buffer
+        let ctx = self.motion_context();
+        self.cut_ranges(Granularity::CharWise, |buf, cursor| {
+            let index = find_char_left_at(buf, cursor, c, current_line)?;
             let extra = if before_char { c.len_utf8() } else { 0 };
-            let cut_slice =
-                &self.line_buffer.get_buffer()[index + extra..self.line_buffer.insertion_point()];
-
-            if !cut_slice.is_empty() {
-                self.cut_buffer.set(cut_slice, Granularity::CharWise);
-
-                if before_char {
-                    self.line_buffer.delete_left_before_char(c, current_line);
-                } else {
-                    self.line_buffer.delete_left_until_char(c, current_line);
-                }
-            }
-        }
+            let start = index + extra;
+            let end = ctx.caret(buf, cursor);
+            (start < end).then_some(start..end)
+        });
     }
 
     fn replace_char(&mut self, character: char) {
-        // Visual `r`: replace every grapheme in the selection with `character`,
-        // preserving line terminators — vim's `r` over a selection.
-        if let Some((start, end)) = self.get_selection() {
-            use unicode_segmentation::UnicodeSegmentation;
-            let replacement: String = self.line_buffer.get_buffer()[start..end]
-                .graphemes(true)
-                .map(|g| {
-                    if g == "\n" || g == "\r\n" || g == "\r" {
-                        g.to_string()
+        use unicode_segmentation::UnicodeSegmentation;
+        let replacements: Vec<(Range<usize>, String)> = {
+            let buf = self.line_buffer.get_buffer();
+            self.line_buffer
+                .cursors()
+                .cursors()
+                .iter()
+                .map(|c| {
+                    if !c.is_empty() {
+                        // Visual `r`: replace every grapheme in the selection with
+                        // `character`, preserving line terminators — vim's `r`
+                        // over a selection.
+                        let range = c.to_range();
+                        let replacement: String = buf[range.clone()]
+                            .graphemes(true)
+                            .map(|g| {
+                                if g == "\n" || g == "\r\n" || g == "\r" {
+                                    g.to_string()
+                                } else {
+                                    character.to_string()
+                                }
+                            })
+                            .collect();
+                        (range, replacement)
                     } else {
-                        character.to_string()
+                        let start = c.caret(buf);
+                        let end = next_grapheme_boundary(buf, start);
+                        (start..end, character.to_string())
                     }
                 })
-                .collect();
-            self.line_buffer.replace_range(start..end, &replacement);
-            self.line_buffer.set_cursor(Cursor::point(start));
-            return;
-        }
-        // Anchor the in-place replace on the caret: under a Block/visual cursor
-        // head is one grapheme past the caret, so deleting+inserting without
-        // collapsing first would clear two graphemes and corrupt the buffer.
-        self.line_buffer.collapse_to_caret();
-        let insertion_point = self.line_buffer.insertion_point();
-        self.line_buffer.delete_right_grapheme();
-
-        self.line_buffer.insert_char(character);
-        self.line_buffer.set_insertion_point(insertion_point);
+                .collect()
+        };
+        self.line_buffer
+            .edit_cursors_indexed(OverlapPolicy::Coalesce, |i, _, _| {
+                let (range, replacement) = &replacements[i];
+                Edit::replace(range.clone(), replacement.as_str(), PostEditCursor::Start)
+            });
     }
 
     fn replace_chars(&mut self, n_chars: usize, string: &str) {
-        // See `replace_char`: collapse the selection so the deletes start at the
-        // caret rather than overshooting from the head.
-        self.line_buffer.collapse_to_caret();
-        for _ in 0..n_chars {
-            self.line_buffer.delete_right_grapheme();
-        }
-
-        self.line_buffer.insert_str(string);
+        self.line_buffer
+            .edit_cursors(OverlapPolicy::Coalesce, |buf, c| {
+                let start = c.caret(buf);
+                let mut end = start;
+                for _ in 0..n_chars {
+                    end = next_grapheme_boundary(buf, end);
+                }
+                Edit::replace(start..end, string, PostEditCursor::End)
+            });
     }
 
     fn move_left(&mut self, select: bool) {
-        let head = self.resolve_head(MotionTarget::Grapheme(Direction::Backward));
-        self.move_head_to(head, select);
+        self.apply_move(MotionTarget::Grapheme(Direction::Backward), select);
     }
 
     fn move_right(&mut self, select: bool) {
-        let head = self.resolve_head(MotionTarget::Grapheme(Direction::Forward));
-        self.move_head_to(head, select);
+        self.apply_move(MotionTarget::Grapheme(Direction::Forward), select);
     }
 
     fn select_all(&mut self) {
         let end = self.line_buffer.len();
-        self.line_buffer.set_cursor(Cursor::new(0, end));
+        self.line_buffer.map_cursors(|_, _| Cursor::new(0, end));
     }
 
     /// Helix `x`: snap out to whole lines, or take one more when already there.
@@ -1310,44 +1420,62 @@ impl Editor {
     /// [`Extend`](EditCommand::Extend) keeps its anchor, so neither can move
     /// both edges to line boundaries *and* notice they were there already.
     fn select_line(&mut self) {
-        let buf = self.line_buffer.get_buffer();
-        let cursor = self.line_buffer.cursor();
-        let (start, end) = (cursor.start(), cursor.end());
-        let first = line::start_of_line(buf, start);
-        // The last byte covered, which for a point is the position itself. Taken
-        // off `end` since that is the exclusive edge and may already be the next
-        // line's first byte.
-        let last = if end > start {
-            prev_grapheme_boundary(buf, end)
-        } else {
-            start
-        };
-        // `None` at an unterminated last line, where the buffer end is the edge.
-        let after = line::start_of_next_line(buf, last).unwrap_or(buf.len());
-        let head = if start == first && end == after {
-            line::start_of_next_line(buf, after).unwrap_or(buf.len())
-        } else {
-            after
-        };
-        self.place(Cursor::new(first, head));
+        self.place_cursors(|buf, cursor| {
+            let (start, end) = (cursor.start(), cursor.end());
+            let first = line::start_of_line(buf, start);
+            // The last byte covered, which for a point is the position itself. Taken
+            // off `end` since that is the exclusive edge and may already be the next
+            // line's first byte.
+            let last = if end > start {
+                prev_grapheme_boundary(buf, end)
+            } else {
+                start
+            };
+            // `None` at an unterminated last line, where the buffer end is the edge.
+            let after = line::start_of_next_line(buf, last).unwrap_or(buf.len());
+            let head = if start == first && end == after {
+                line::start_of_next_line(buf, after).unwrap_or(buf.len())
+            } else {
+                after
+            };
+            Cursor::new(first, head)
+        });
     }
 
     #[cfg(feature = "system_clipboard")]
     fn cut_selection_to_system(&mut self) {
-        if let Some((start, end)) = self.get_selection() {
-            let cut_slice = &self.line_buffer.get_buffer()[start..end];
-            self.system_clipboard.set(cut_slice, Granularity::CharWise);
-            self.cut_range(start..end);
-            self.clear_selection();
+        if self
+            .line_buffer
+            .cursors()
+            .cursors()
+            .iter()
+            .all(Cursor::is_empty)
+        {
+            return;
         }
+        let entries = self.selected_entries();
+        write_clipboard_entries(
+            self.system_clipboard.deref_mut(),
+            entries,
+            Granularity::CharWise,
+        );
+        self.cut_selection_to_cut_buffer(Granularity::CharWise);
     }
 
     fn cut_selection_to_cut_buffer(&mut self, granularity: Granularity) {
-        if let Some((start, end)) = self.get_selection() {
-            let sel = Cursor::new(start, end);
-            self.operate(sel, OperatorVerb::Cut, granularity);
-            self.clear_selection();
+        if self
+            .line_buffer
+            .cursors()
+            .cursors()
+            .iter()
+            .all(Cursor::is_empty)
+        {
+            return;
         }
+        self.operate_cursors(OperatorVerb::Cut, granularity, |_, c| {
+            (!c.is_empty()).then_some(c)
+        });
+        self.clear_selection();
     }
 
     /// Helix `Alt-d`: drop the selection without touching the cut buffer.
@@ -1355,52 +1483,112 @@ impl Editor {
     /// `OperatorVerb::Erase` is the register-free deletion the motion-shaped
     /// `Erase` already uses; only the span differs.
     fn erase_selection(&mut self) {
-        if let Some((start, end)) = self.get_selection() {
-            let sel = Cursor::new(start, end);
-            self.operate(sel, OperatorVerb::Erase, Granularity::CharWise);
-            self.clear_selection();
+        if self
+            .line_buffer
+            .cursors()
+            .cursors()
+            .iter()
+            .all(Cursor::is_empty)
+        {
+            return;
         }
+        self.operate_cursors(OperatorVerb::Erase, Granularity::CharWise, |_, c| {
+            (!c.is_empty()).then_some(c)
+        });
+        self.clear_selection();
+    }
+
+    fn selected_entries(&self) -> Vec<String> {
+        let buf = self.line_buffer.get_buffer();
+        self.line_buffer
+            .cursors()
+            .cursors()
+            .iter()
+            .map(|c| {
+                if c.is_empty() {
+                    String::new()
+                } else {
+                    buf[c.to_range()].to_owned()
+                }
+            })
+            .collect()
     }
 
     #[cfg(feature = "system_clipboard")]
     fn copy_selection_to_system(&mut self) -> EditCommandStatus {
-        let Some((start, end)) = self.get_selection() else {
+        if self
+            .line_buffer
+            .cursors()
+            .cursors()
+            .iter()
+            .all(Cursor::is_empty)
+        {
             return EditCommandStatus::Inapplicable;
-        };
-
-        let cut_slice = &self.line_buffer.get_buffer()[start..end];
-        self.system_clipboard.set(cut_slice, Granularity::CharWise);
+        }
+        let entries = self.selected_entries();
+        self.system_clipboard
+            .set_entries(entries, Granularity::CharWise);
         EditCommandStatus::Applied
     }
 
     fn copy_selection_to_cut_buffer(&mut self) -> EditCommandStatus {
-        let Some((start, end)) = self.get_selection() else {
+        if self
+            .line_buffer
+            .cursors()
+            .cursors()
+            .iter()
+            .all(Cursor::is_empty)
+        {
             return EditCommandStatus::Inapplicable;
-        };
-
-        let cut_slice = &self.line_buffer.get_buffer()[start..end];
-        self.cut_buffer.set(cut_slice, Granularity::CharWise);
+        }
+        let entries = self.selected_entries();
+        self.cut_buffer.set_entries(entries, Granularity::CharWise);
         EditCommandStatus::Applied
     }
 
+    fn transform_selections(&mut self, mut f: impl FnMut(&str) -> String) {
+        let replacements: Vec<Option<(Range<usize>, String, PostEditCursor)>> = {
+            let buf = self.line_buffer.get_buffer();
+            self.line_buffer
+                .cursors()
+                .cursors()
+                .iter()
+                .map(|c| {
+                    if c.is_empty() {
+                        None
+                    } else {
+                        let range = c.to_range();
+                        let post = if c.head() >= c.anchor() {
+                            PostEditCursor::Select
+                        } else {
+                            PostEditCursor::SelectBackward
+                        };
+                        Some((range.clone(), f(&buf[range]), post))
+                    }
+                })
+                .collect()
+        };
+        self.line_buffer
+            .edit_cursors_indexed(OverlapPolicy::Reject, |i, _, c| {
+                if let Some((range, replacement, post)) = &replacements[i] {
+                    Edit::replace(range.clone(), replacement.as_str(), *post)
+                } else {
+                    Edit::noop(c.head())
+                }
+            });
+    }
+
     fn lowercase_selection(&mut self) {
-        if let Some((start, end)) = self.get_selection() {
-            let lowercase_slice = self.line_buffer.get_buffer()[start..end].to_ascii_lowercase();
-            self.line_buffer.replace_range(start..end, &lowercase_slice);
-        }
+        self.transform_selections(str::to_ascii_lowercase);
     }
 
     fn uppercase_selection(&mut self) {
-        if let Some((start, end)) = self.get_selection() {
-            let uppercase_slice = self.line_buffer.get_buffer()[start..end].to_ascii_uppercase();
-            self.line_buffer.replace_range(start..end, &uppercase_slice);
-        }
+        self.transform_selections(str::to_ascii_uppercase);
     }
 
     fn switchcase_selection(&mut self) {
-        if let Some((start, end)) = self.get_selection() {
-            let switchcase_slice = self.line_buffer.get_buffer()[start..end]
-                .chars()
+        self.transform_selections(|s| {
+            s.chars()
                 .map(|ch| {
                     if ch.is_ascii_lowercase() {
                         ch.to_ascii_uppercase()
@@ -1408,10 +1596,42 @@ impl Editor {
                         ch.to_ascii_lowercase()
                     }
                 })
-                .collect::<String>();
-            self.line_buffer
-                .replace_range(start..end, &switchcase_slice);
-        }
+                .collect()
+        });
+    }
+
+    pub(crate) fn has_multiple_cursors(&self) -> bool {
+        self.line_buffer.cursors().len() > 1
+    }
+
+    #[cfg(feature = "multicursor")]
+    pub(crate) fn collapse_to_primary_cursor(&mut self) {
+        self.line_buffer.collapse_to_primary();
+    }
+
+    /// Render spans for all non-primary cursors in ascending buffer order.
+    #[cfg(feature = "multicursor")]
+    pub(crate) fn secondary_cursor_spans(&self) -> Vec<CursorRenderSpan> {
+        let buf = self.get_buffer();
+        let ctx = self.motion_context();
+        let primary_idx = self.line_buffer.cursors().primary_index();
+        let cursors = self.line_buffer.cursors().cursors();
+        cursors[..primary_idx]
+            .iter()
+            .chain(&cursors[primary_idx + 1..])
+            .map(|&c| {
+                let pos = ctx.caret(buf, c);
+                let head_cell = if pos < buf.len() {
+                    pos..next_grapheme_boundary(buf, pos)
+                } else {
+                    pos..pos
+                };
+                CursorRenderSpan {
+                    selection: c.to_range(),
+                    head_cell,
+                }
+            })
+            .collect()
     }
 
     /// If a selection is active returns the selected range, otherwise None.
@@ -1440,11 +1660,14 @@ impl Editor {
     }
 
     fn backspace(&mut self) {
-        if self.line_buffer.selection_anchor().is_some() {
-            self.line_buffer.delete_selection();
-        } else {
-            self.line_buffer.delete_left_grapheme();
-        }
+        self.line_buffer.delete_cursors(|buf, c| {
+            if !c.is_empty() {
+                c.to_range()
+            } else {
+                let pos = c.caret(buf);
+                prev_grapheme_boundary(buf, c.head()).min(pos)..pos
+            }
+        });
     }
 
     /// Cut the grapheme left of the caret into the cut buffer (vi `X`).
@@ -1458,19 +1681,24 @@ impl Editor {
     /// unlike the `cross_line_cursor`-gated clamp in `resolve_head`).
     fn cut_char_left(&mut self) {
         self.clear_selection();
-        let cur_pos = self.line_buffer.insertion_point();
-        let left_index = self.line_buffer.grapheme_left_index();
-        if left_index < cur_pos && left_index >= self.line_buffer.current_line_range().start {
-            self.cut_range(left_index..cur_pos);
-        }
+        let ctx = self.motion_context();
+        self.cut_ranges(Granularity::CharWise, |buf, c| {
+            let cur_pos = ctx.caret(buf, c);
+            let left_index = prev_grapheme_boundary(buf, c.head());
+            let line_start = line::line_range(buf, c.head()).start;
+            (left_index < cur_pos && left_index >= line_start).then_some(left_index..cur_pos)
+        });
     }
 
     fn delete(&mut self) {
-        if self.line_buffer.selection_anchor().is_some() {
-            self.line_buffer.delete_selection();
-        } else {
-            self.line_buffer.delete_right_grapheme();
-        }
+        self.line_buffer.delete_cursors(|buf, c| {
+            if !c.is_empty() {
+                c.to_range()
+            } else {
+                let pos = c.caret(buf);
+                pos..next_grapheme_boundary(buf, c.head()).max(pos)
+            }
+        });
     }
 
     fn move_word_left(&mut self, select: bool) {
@@ -1517,19 +1745,44 @@ impl Editor {
     }
 
     fn insert_pair(&mut self, open: char, close: char) {
-        if let Some((start, end)) = self.get_selection() {
-            let selected = self.line_buffer.get_buffer()[start..end].to_string();
-            let replacement = format!("{open}{selected}{close}");
-            self.line_buffer.replace_range(start..end, &replacement);
-            self.line_buffer.set_cursor(Cursor::point(
-                start + open.len_utf8() + selected.len() + close.len_utf8(),
-            ));
-        } else {
-            self.line_buffer.insert_char(open);
-            let inner = self.line_buffer.insertion_point();
-            self.line_buffer.insert_char(close);
-            self.line_buffer.set_cursor(Cursor::point(inner));
-        }
+        let edits: Vec<(Range<usize>, String, bool)> = {
+            let buf = self.line_buffer.get_buffer();
+            self.line_buffer
+                .cursors()
+                .cursors()
+                .iter()
+                .map(|c| {
+                    if !c.is_empty() {
+                        let range = c.to_range();
+                        (
+                            range.clone(),
+                            format!("{open}{}{close}", &buf[range]),
+                            false,
+                        )
+                    } else {
+                        let pos = c.caret(buf);
+                        (pos..pos, format!("{open}{close}"), true)
+                    }
+                })
+                .collect()
+        };
+        let close_len = close.len_utf8();
+        self.line_buffer
+            .edit_cursors_indexed(OverlapPolicy::Reject, |i, _, _| {
+                let (range, replacement, _) = &edits[i];
+                Edit::replace(range.clone(), replacement.as_str(), PostEditCursor::End)
+            });
+        // Point cursors land between `open` and `close`; selections land after `close`.
+        let mut idx = 0;
+        self.line_buffer.map_cursors(|_, c| {
+            let was_empty = edits.get(idx).is_some_and(|(_, _, empty)| *empty);
+            idx += 1;
+            if was_empty {
+                Cursor::point(c.head().saturating_sub(close_len))
+            } else {
+                c
+            }
+        });
     }
 
     /// Replace the text from the caret to the end of its line with
@@ -1586,19 +1839,20 @@ impl Editor {
     /// the old line.
     fn insert_newline_above(&mut self) {
         self.clear_selection();
-        let index = self.line_buffer.find_char_left('\n', false).unwrap_or(0);
-        self.line_buffer.set_insertion_point(index);
-        self.line_buffer.insert_newline();
+        self.line_buffer
+            .edit_cursors(OverlapPolicy::Coalesce, |buf, c| {
+                let index = find_char_left_at(buf, c, '\n', false).unwrap_or(0);
+                Edit::insert(index, "\n")
+            });
     }
 
     fn insert_newline_below(&mut self) {
         self.clear_selection();
-        let index = self
-            .line_buffer
-            .find_char_right('\n', false)
-            .unwrap_or(self.line_buffer.len());
-        self.line_buffer.set_insertion_point(index);
-        self.line_buffer.insert_newline();
+        self.line_buffer
+            .edit_cursors(OverlapPolicy::Coalesce, |buf, c| {
+                let index = find_char_right_at(buf, c.head(), '\n', false).unwrap_or(buf.len());
+                Edit::insert(index, "\n")
+            });
     }
 
     #[cfg(feature = "system_clipboard")]
@@ -1614,372 +1868,269 @@ impl Editor {
         insert_clipboard_content_after(&mut self.line_buffer, self.cut_buffer.deref_mut());
     }
 
-    fn cut_range(&mut self, range: Range<usize>) {
-        self.cut_range_with(range, Granularity::CharWise);
-    }
-
-    fn cut_range_with(&mut self, range: Range<usize>, granularity: Granularity) {
-        if range.start <= range.end {
-            self.copy_range_with(range.clone(), granularity);
-            self.line_buffer.clear_range_safe(range.clone());
-            self.line_buffer.set_insertion_point(range.start);
-        }
-    }
-
-    fn copy_range(&mut self, range: Range<usize>) {
-        self.copy_range_with(range, Granularity::CharWise);
-    }
-
-    fn copy_range_with(&mut self, range: Range<usize>, granularity: Granularity) {
-        if range.start < range.end {
-            let slice = &self.line_buffer.get_buffer()[range];
-            self.cut_buffer.set(slice, granularity);
-        }
-    }
-
-    /// Return the range of the word under the cursor.
-    /// A word consists of a sequence of letters, digits and underscores,
-    /// separated with white space.
-    /// A block of whitespace under the cursor is also treated as a word.
-    ///
-    /// `text_object_scope` Inner includes only the word itself
-    /// while Around also includes trailing whitespace,
-    /// or preceding whitespace if there is no trailing whitespace.
-    fn word_text_object_range(&self, text_object_scope: TextObjectScope) -> Range<usize> {
-        self.line_buffer
-            .current_whitespace_range()
-            .unwrap_or_else(|| {
-                let word_range = self.line_buffer.current_word_range();
-                match text_object_scope {
-                    TextObjectScope::Inner => word_range,
-                    TextObjectScope::Around => {
-                        self.line_buffer.expand_range_with_whitespace(word_range)
-                    }
-                }
-            })
-    }
-
-    /// Return the range of the WORD under the cursor.
-    /// A WORD consists of a sequence of non-blank characters, separated with white space.
-    /// A block of whitespace under the cursor is also treated as a word.
-    ///
-    /// `text_object_scope` Inner includes only the word itself
-    /// while Around also includes trailing whitespace,
-    /// or preceding whitespace if there is no trailing whitespace.
-    fn big_word_text_object_range(&self, text_object_scope: TextObjectScope) -> Range<usize> {
-        self.line_buffer
-            .current_whitespace_range()
-            .unwrap_or_else(|| {
-                let big_word_range = self.line_buffer.current_big_word_range();
-                match text_object_scope {
-                    TextObjectScope::Inner => big_word_range,
-                    TextObjectScope::Around => self
-                        .line_buffer
-                        .expand_range_with_whitespace(big_word_range),
-                }
-            })
-    }
-
-    /// Returns `Some(Range<usize>)` for range inside the character pair in `pair_group`
-    /// at or surrounding the cursor, the next pair if no pairs in `pair_group`
-    /// surround the cursor, or `None` if there are no pairs from `pair_group` found.
-    ///
-    /// `text_object_scope` [`TextObjectScope::Inner`] includes only the range inside the pair
-    /// whereas [`TextObjectScope::Around`] also includes the surrounding pair characters
-    ///
-    /// If multiple pair types exist, returns the innermost pair that surrounds
-    /// the cursor. Handles empty pair as zero-length ranges inside pair.
-    /// For asymmetric pairs like `(` `)` the search is multi-line, however,
-    /// for symmetric pairs like `"` `"` the search is restricted to the current line.
-    fn matching_pair_group_text_object_range(
-        &self,
-        text_object_scope: TextObjectScope,
-        matching_pair_group: &[(char, char)],
-        check_next: bool,
-    ) -> Option<Range<usize>> {
-        self.line_buffer
-            .range_inside_current_pair_in_group(matching_pair_group)
-            .or_else(|| {
-                if check_next {
-                    self.line_buffer
-                        .range_inside_next_pair_in_group(matching_pair_group)
-                } else {
-                    None
-                }
-            })
-            .and_then(|pair_range| match text_object_scope {
-                TextObjectScope::Inner => Some(pair_range),
-                TextObjectScope::Around => self.expand_range_to_include_pair(pair_range),
-            })
-    }
-
-    /// Returns `Some(Range<usize>)` for range inside brackets (`()`, `[]`, `{}`)
-    /// at or surrounding the cursor, the next pair of brackets if no brackets
-    /// surround the cursor, or `None` if there are no brackets found.
-    ///
-    /// `text_object_scope` [`TextObjectScope::Inner`] includes only the range inside the pair
-    /// whereas [`TextObjectScope::Around`] also includes the surrounding pair characters
-    ///
-    /// If multiple bracket types exist, returns the innermost pair that surrounds
-    /// the cursor. Handles empty brackets as zero-length ranges inside brackets.
-    /// Includes brackets that span multiple lines.
-    fn bracket_text_object_range(
-        &self,
-        text_object_scope: TextObjectScope,
-        brackets_type: TextObjectBracket,
-        check_next: bool,
-    ) -> Option<Range<usize>> {
-        const BRACKET_PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
-        let pairs = match brackets_type {
-            TextObjectBracket::Parenthesis => &BRACKET_PAIRS[0..1],
-            TextObjectBracket::SquareBracket => &BRACKET_PAIRS[1..2],
-            TextObjectBracket::CurlyBracket => &BRACKET_PAIRS[2..3],
-            TextObjectBracket::AngleBracket => &BRACKET_PAIRS[3..4],
-            TextObjectBracket::All => BRACKET_PAIRS,
-        };
-        self.matching_pair_group_text_object_range(text_object_scope, pairs, check_next)
-    }
-
-    /// Returns `Some(Range<usize>)` for the range inside quotes (`""`, `''` or `\`\`\`)
-    /// at the cursor, the next pair of quotes if the cursor is not within quotes,
-    /// or `None` if there are no quotes found.
-    ///
-    /// Quotes are restricted to the current line.
-    ///
-    /// `text_object_scope` [`TextObjectScope::Inner`] includes only the range inside the pair
-    /// whereas [`TextObjectScope::Around`] also includes the surrounding pair characters
-    ///
-    /// If multiple quote types exist, returns the innermost pair that surrounds
-    /// the cursor. Handles empty quotes as zero-length ranges inside quote.
-    fn quote_text_object_range(
-        &self,
-        text_object_scope: TextObjectScope,
-        quote_type: TextObjectQuote,
-        check_next: bool,
-    ) -> Option<Range<usize>> {
-        const QUOTE_PAIRS: &[(char, char)] = &[('\'', '\''), ('"', '"'), ('`', '`')];
-        let pairs = match quote_type {
-            TextObjectQuote::SingleQuote => &QUOTE_PAIRS[0..1],
-            TextObjectQuote::DoubleQuote => &QUOTE_PAIRS[1..2],
-            TextObjectQuote::Tick => &QUOTE_PAIRS[2..3],
-            TextObjectQuote::All => QUOTE_PAIRS,
-        };
-        self.matching_pair_group_text_object_range(text_object_scope, pairs, check_next)
-    }
-
-    /// Get the bounds for a text object operation
-    fn text_object_range(&self, text_object: TextObject) -> Option<Range<usize>> {
-        match text_object.object_type {
-            TextObjectType::Word => Some(self.word_text_object_range(text_object.scope)),
-            TextObjectType::BigWord => Some(self.big_word_text_object_range(text_object.scope)),
-            TextObjectType::Brackets(brackets_type) => self.bracket_text_object_range(
-                text_object.scope,
-                brackets_type,
-                text_object.check_next,
-            ),
-            TextObjectType::Quotes(quote_type) => {
-                self.quote_text_object_range(text_object.scope, quote_type, text_object.check_next)
-            }
-            TextObjectType::Pair { left, right } => self.matching_pair_group_text_object_range(
-                text_object.scope,
-                &[(left, right)],
-                text_object.check_next,
-            ),
-        }
-    }
-
     fn cut_text_object(&mut self, text_object: TextObject) {
-        if let Some(range) = self.text_object_range(text_object) {
-            self.cut_range(range);
-        }
+        self.cut_ranges(Granularity::CharWise, |buf, c| {
+            text_object_range_at(buf, c.head(), text_object)
+        });
     }
 
     fn copy_text_object(&mut self, text_object: TextObject) {
-        if let Some(range) = self.text_object_range(text_object) {
-            self.copy_range(range);
-        }
+        self.copy_ranges(Granularity::CharWise, |buf, c| {
+            text_object_range_at(buf, c.head(), text_object)
+        });
     }
 
     fn add_text_object(&mut self, text_object: TextObjectType) {
-        let Some(pair) = text_object.to_chars() else {
+        let Some((open, close)) = text_object.to_chars() else {
             return;
         };
-        let cursor = self.line_buffer.cursor();
-        let cursor_forward = cursor.with_direction(super::cursor::Direction::Forward);
-        self.line_buffer.set_cursor(cursor_forward);
-        self.line_buffer.insert_char(pair.1);
-        self.line_buffer.set_cursor(cursor_forward.flip());
-        self.line_buffer.insert_char(pair.0);
-        self.place(Cursor::new(
-            cursor.anchor() + pair.0.len_utf8(),
-            cursor.head() + pair.0.len_utf8(),
-        ));
+        let open_len = open.len_utf8();
+        let close_len = close.len_utf8();
+        let edits: Vec<(Range<usize>, String, PostEditCursor)> = {
+            let buf = self.line_buffer.get_buffer();
+            self.line_buffer
+                .cursors()
+                .cursors()
+                .iter()
+                .map(|c| {
+                    let range = c.to_range();
+                    let post = if c.head() >= c.anchor() {
+                        PostEditCursor::Select
+                    } else {
+                        PostEditCursor::SelectBackward
+                    };
+                    (range.clone(), format!("{open}{}{close}", &buf[range]), post)
+                })
+                .collect()
+        };
+        self.line_buffer
+            .edit_cursors_indexed(OverlapPolicy::Reject, |i, _, _| {
+                let (range, replacement, post) = &edits[i];
+                Edit::replace(range.clone(), replacement.as_str(), *post)
+            });
+        // Shrink each wrapped cursor inward past `open` and `close` so every
+        // cursor keeps its original interior span and direction.
+        self.place_cursors(|_, c| {
+            if c.head() >= c.anchor() {
+                Cursor::new(c.anchor() + open_len, c.head().saturating_sub(close_len))
+            } else {
+                Cursor::new(c.anchor().saturating_sub(close_len), c.head() + open_len)
+            }
+        });
     }
 
     fn remove_text_object(&mut self, text_object: TextObjectType) {
-        let Some((left_len, right_len)) = text_object
-            .to_chars()
-            .map(|(l, r)| (l.len_utf8(), r.len_utf8()))
-        else {
-            return;
-        };
-        let cursor = self.line_buffer.cursor();
-        self.line_buffer.set_cursor(Cursor::point(cursor.head()));
-        let Some(range) = self.text_object_range(TextObject {
-            scope: TextObjectScope::Inner,
-            object_type: text_object,
-            check_next: false,
-        }) else {
-            self.line_buffer.set_cursor(cursor);
-            return;
-        };
-        let range = range.start - left_len..range.end;
-        self.line_buffer
-            .clear_range(range.end..range.end + right_len);
-        self.line_buffer
-            .clear_range(range.start..range.start + left_len);
-        let is_range_empty = (range.end - range.start) == left_len;
-        let mut anchor = cursor.anchor();
-        if cursor.anchor() > range.start || cursor.anchor() == range.start && is_range_empty {
-            anchor = anchor.saturating_sub(left_len);
-        }
-        if cursor.anchor() > range.end {
-            anchor = anchor.saturating_sub(right_len);
-        }
-        let mut head = cursor.head();
-        if cursor.head() > range.start || is_range_empty {
-            head = head.saturating_sub(left_len);
-        }
-        if cursor.head() > range.end || cursor.head() == range.end && is_range_empty {
-            head = head.saturating_sub(right_len);
-        }
-        let new_cursor = Cursor::new(anchor, head);
-        self.place(new_cursor);
+        self.rewrite_surrounding_pairs(text_object, None);
     }
+
     fn replace_text_object(&mut self, old: TextObjectType, new: TextObjectType) {
+        self.rewrite_surrounding_pairs(old, Some(new));
+    }
+
+    /// Remove (`new == None`) or replace (`new == Some(...)`) the surrounding
+    /// pair of type `old` for every cursor that sits inside one.
+    fn rewrite_surrounding_pairs(&mut self, old: TextObjectType, new: Option<TextObjectType>) {
         let Some((old_left_len, old_right_len)) =
             old.to_chars().map(|(l, r)| (l.len_utf8(), r.len_utf8()))
         else {
             return;
         };
-        let Some((new_left_len, new_right_len)) =
-            new.to_chars().map(|(l, r)| (l.len_utf8(), r.len_utf8()))
-        else {
-            return;
+        let new_chars = match new {
+            Some(new_type) => {
+                let Some(chars) = new_type.to_chars() else {
+                    return;
+                };
+                Some(chars)
+            }
+            None => None,
         };
-        let cursor = self.line_buffer.cursor();
-        self.line_buffer.set_cursor(Cursor::point(cursor.head()));
-        let Some(range) = self.text_object_range(TextObject {
-            scope: TextObjectScope::Inner,
-            object_type: old,
-            check_next: false,
-        }) else {
-            self.line_buffer.set_cursor(cursor);
-            return;
-        };
-        self.remove_text_object(old);
-        self.line_buffer.set_cursor(Cursor::new(
-            range.start - old_left_len,
-            range.end - old_left_len,
-        ));
-        self.add_text_object(new);
 
-        let (left_diff, right_diff) = (
-            old_left_len as isize - new_left_len as isize,
-            old_right_len as isize - new_right_len as isize,
-        );
-        if left_diff == 0 && right_diff == 0 {
-            self.place(cursor);
-            return;
-        }
-        let mut anchor = cursor.anchor();
-        if cursor.anchor() >= range.start {
-            anchor = anchor.saturating_sub_signed(left_diff);
-        }
-        if cursor.anchor() > range.end {
-            anchor = anchor.saturating_sub_signed(right_diff);
-        }
-        let mut head = cursor.head();
-        if cursor.head() >= range.start {
-            head = head.saturating_sub_signed(left_diff);
-        }
-        if cursor.head() > range.end {
-            head = head.saturating_sub_signed(right_diff);
-        }
-        let new_cursor = Cursor::new(anchor, head);
-        self.place(new_cursor);
+        let (new_buf, applied_pairs): (String, Vec<Range<usize>>) = {
+            let buf = self.line_buffer.get_buffer();
+            let mut inner_ranges: Vec<Range<usize>> = self
+                .line_buffer
+                .cursors()
+                .cursors()
+                .iter()
+                .filter_map(|c| {
+                    text_object_range_at(
+                        buf,
+                        c.head(),
+                        TextObject {
+                            scope: TextObjectScope::Inner,
+                            object_type: old,
+                            check_next: false,
+                        },
+                    )
+                })
+                .collect();
+            if inner_ranges.is_empty() {
+                return;
+            }
+            // Sort by outer start (and widest outer end first) and keep
+            // disjoint pairs so shared or nested pairs are only rewritten once.
+            inner_ranges.sort_by(|a, b| {
+                (a.start - old_left_len)
+                    .cmp(&(b.start - old_left_len))
+                    .then_with(|| b.end.cmp(&a.end))
+            });
+            let mut disjoint: Vec<Range<usize>> = Vec::with_capacity(inner_ranges.len());
+            for inner in inner_ranges {
+                let outer_start = inner.start - old_left_len;
+                if let Some(prev) = disjoint.last() {
+                    let prev_outer_end = prev.end + old_right_len;
+                    if outer_start < prev_outer_end {
+                        continue;
+                    }
+                }
+                disjoint.push(inner);
+            }
+
+            let mut out = String::with_capacity(buf.len());
+            let mut last = 0;
+            for inner in &disjoint {
+                let outer_start = inner.start - old_left_len;
+                let outer_end = inner.end + old_right_len;
+                out.push_str(&buf[last..outer_start]);
+                if let Some((nl, nr)) = new_chars {
+                    out.push(nl);
+                    out.push_str(&buf[inner.clone()]);
+                    out.push(nr);
+                } else {
+                    out.push_str(&buf[inner.clone()]);
+                }
+                last = outer_end;
+            }
+            out.push_str(&buf[last..]);
+            (out, disjoint)
+        };
+
+        self.line_buffer
+            .replace_buffer_and_map_cursors(new_buf, |cursor| {
+                let orig_anchor = cursor.anchor();
+                let orig_head = cursor.head();
+                match new_chars {
+                    None => {
+                        let mut anchor = orig_anchor;
+                        let mut head = orig_head;
+                        for inner in &applied_pairs {
+                            let outer_start = inner.start - old_left_len;
+                            let is_empty = inner.is_empty();
+                            if orig_anchor > outer_start || (orig_anchor == outer_start && is_empty)
+                            {
+                                anchor = anchor.saturating_sub(old_left_len);
+                            }
+                            if orig_anchor > inner.end {
+                                anchor = anchor.saturating_sub(old_right_len);
+                            }
+                            if orig_head > outer_start || (is_empty && orig_head >= outer_start) {
+                                head = head.saturating_sub(old_left_len);
+                            }
+                            if orig_head > inner.end || (orig_head == inner.end && is_empty) {
+                                head = head.saturating_sub(old_right_len);
+                            }
+                        }
+                        Cursor::new(anchor, head)
+                    }
+                    Some((nl, nr)) => {
+                        let left_diff = old_left_len as isize - nl.len_utf8() as isize;
+                        let right_diff = old_right_len as isize - nr.len_utf8() as isize;
+                        if left_diff == 0 && right_diff == 0 {
+                            return cursor;
+                        }
+                        let mut anchor = orig_anchor;
+                        let mut head = orig_head;
+                        for inner in &applied_pairs {
+                            if orig_anchor >= inner.start {
+                                anchor = anchor.saturating_sub_signed(left_diff);
+                            }
+                            if orig_anchor > inner.end {
+                                anchor = anchor.saturating_sub_signed(right_diff);
+                            }
+                            if orig_head >= inner.start {
+                                head = head.saturating_sub_signed(left_diff);
+                            }
+                            if orig_head > inner.end {
+                                head = head.saturating_sub_signed(right_diff);
+                            }
+                        }
+                        Cursor::new(anchor, head)
+                    }
+                }
+            });
+        self.commit_cursor();
     }
 
     fn select_text_object(&mut self, text_object: TextObject) {
-        if let Some(range) = self.text_object_range(text_object) {
-            self.place(Cursor::new(range.start, range.end));
-        }
+        self.place_cursors(
+            |buf, c| match text_object_range_at(buf, c.head(), text_object) {
+                Some(range) => Cursor::new(range.start, range.end),
+                None => c,
+            },
+        );
     }
 
     pub(crate) fn copy_from_start(&mut self) {
-        let insertion_offset = self.line_buffer.insertion_point();
-        if insertion_offset > 0 {
-            self.cut_buffer.set(
-                &self.line_buffer.get_buffer()[..insertion_offset],
-                Granularity::CharWise,
-            );
-        }
+        let ctx = self.motion_context();
+        self.copy_ranges(Granularity::CharWise, |buf, c| {
+            let pos = ctx.caret(buf, c);
+            (pos > 0).then_some(0..pos)
+        });
     }
 
     pub(crate) fn copy_from_start_linewise(&mut self) {
-        let insertion_point = self.line_buffer.insertion_point();
-        let end_offset = self.line_buffer.get_buffer()[insertion_point..]
-            .find('\n')
-            .map_or(self.line_buffer.len(), |offset| insertion_point + offset);
-        if end_offset > 0 {
-            self.cut_buffer.set(
-                &self.line_buffer.get_buffer()[..end_offset],
-                Granularity::LineWise,
-            );
-        }
+        let ctx = self.motion_context();
+        self.copy_ranges(Granularity::LineWise, |buf, c| {
+            let insertion_point = ctx.caret(buf, c);
+            let end_offset = buf[insertion_point..]
+                .find('\n')
+                .map_or(buf.len(), |offset| insertion_point + offset);
+            (end_offset > 0).then_some(0..end_offset)
+        });
         self.line_buffer.move_to_start();
     }
 
     pub(crate) fn copy_from_line_start(&mut self) {
-        let previous_offset = self.line_buffer.insertion_point();
-        let start_offset = {
-            let temp_pos = self.line_buffer.insertion_point();
-            self.line_buffer.move_to_line_start();
-            let start = self.line_buffer.insertion_point();
-            self.line_buffer.set_insertion_point(temp_pos);
-            start
-        };
-        let copy_range = start_offset..previous_offset;
-        self.copy_range(copy_range);
+        let ctx = self.motion_context();
+        self.copy_ranges(Granularity::CharWise, |buf, c| {
+            let pos = ctx.caret(buf, c);
+            let start = line::start_of_line(buf, c.head());
+            (start < pos).then_some(start..pos)
+        });
     }
 
     pub(crate) fn copy_from_line_non_blank_start(&mut self) {
-        let cursor_pos = self.line_buffer.insertion_point();
-        self.line_buffer.move_to_line_non_blank_start();
-        let other_pos = self.line_buffer.insertion_point();
-        self.line_buffer.set_insertion_point(cursor_pos);
-        let copy_range = min(cursor_pos, other_pos)..max(cursor_pos, other_pos);
-        self.copy_range(copy_range);
+        let ctx = self.motion_context();
+        self.copy_ranges(Granularity::CharWise, |buf, c| {
+            let pos = ctx.caret(buf, c);
+            let other = line::non_blank_start_or_eol(buf, c.head());
+            Some(min(pos, other)..max(pos, other))
+        });
     }
 
     pub(crate) fn copy_from_end(&mut self) {
-        let copy_range = self.line_buffer.insertion_point()..self.line_buffer.len();
-        self.copy_range(copy_range);
+        let ctx = self.motion_context();
+        self.copy_ranges(Granularity::CharWise, |buf, c| {
+            Some(ctx.caret(buf, c)..buf.len())
+        });
     }
 
     pub(crate) fn copy_from_end_linewise(&mut self) {
         self.line_buffer.move_to_line_start();
-        let copy_range = self.line_buffer.insertion_point()..self.line_buffer.len();
-        if copy_range.start < copy_range.end {
-            let slice = &self.line_buffer.get_buffer()[copy_range];
-            self.cut_buffer.set(slice, Granularity::LineWise);
-        }
+        let ctx = self.motion_context();
+        self.copy_ranges(Granularity::LineWise, |buf, c| {
+            let start = ctx.caret(buf, c);
+            (start < buf.len()).then_some(start..buf.len())
+        });
     }
 
     pub(crate) fn copy_to_line_end(&mut self) {
-        let copy_range =
-            self.line_buffer.insertion_point()..self.line_buffer.find_current_line_end();
-        self.copy_range(copy_range);
+        let ctx = self.motion_context();
+        self.copy_ranges(Granularity::CharWise, |buf, c| {
+            let pos = ctx.caret(buf, c);
+            let eol = line::end_of_line(buf, c.head());
+            (pos < eol).then_some(pos..eol)
+        });
     }
 
     pub(crate) fn copy_word_left(&mut self) {
@@ -2026,27 +2177,433 @@ impl Editor {
     }
 
     pub(crate) fn copy_right_until_char(&mut self, c: char, before_char: bool, current_line: bool) {
-        if let Some(index) = self.line_buffer.find_char_right(c, current_line) {
+        let ctx = self.motion_context();
+        self.copy_ranges(Granularity::CharWise, |buf, cursor| {
+            let index = find_char_right_at(buf, cursor.head(), c, current_line)?;
             let extra = if before_char { 0 } else { c.len_utf8() };
-            let copy_range = self.line_buffer.insertion_point()..index + extra;
-            self.copy_range(copy_range);
-        }
+            let start = ctx.caret(buf, cursor);
+            let end = index + extra;
+            (start < end).then_some(start..end)
+        });
     }
 
     pub(crate) fn copy_left_until_char(&mut self, c: char, before_char: bool, current_line: bool) {
-        if let Some(index) = self.line_buffer.find_char_left(c, current_line) {
+        let ctx = self.motion_context();
+        self.copy_ranges(Granularity::CharWise, |buf, cursor| {
+            let index = find_char_left_at(buf, cursor, c, current_line)?;
             let extra = if before_char { c.len_utf8() } else { 0 };
-            let copy_range = index + extra..self.line_buffer.insertion_point();
-            self.copy_range(copy_range);
+            let start = index + extra;
+            let end = ctx.caret(buf, cursor);
+            (start < end).then_some(start..end)
+        });
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn copy_cursor_to_line(&mut self, direction: Direction) {
+        self.line_buffer
+            .flat_map_cursors(PrimaryPolicy::relative(Pick::Last), |buf, c, out| {
+                out.push(c);
+                if let Some(new_c) = line::copy_cursor_to_line(buf, c, direction) {
+                    out.push(new_c);
+                }
+            });
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn keep_primary_cursor(&mut self) {
+        self.line_buffer.collapse_to_primary();
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn remove_primary_cursor(&mut self) {
+        let idx = self.line_buffer.cursors().primary_index();
+        let _ = self.line_buffer.remove_cursor(idx);
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn rotate_primary_cursor(&mut self, direction: Direction) {
+        self.line_buffer.cycle_primary(direction);
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn split_selection_on_newlines(&mut self) {
+        self.line_buffer
+            .flat_map_cursors(PrimaryPolicy::relative(Pick::First), |buf, c, out| {
+                let dir = c.direction();
+                let slice = &buf[c.to_range()];
+                if !slice.contains('\n') {
+                    out.push(c);
+                    return;
+                }
+                let mut seg_start = 0usize;
+                for (nl_pos, _) in slice.match_indices('\n') {
+                    let seg_end = if nl_pos > seg_start && slice.as_bytes()[nl_pos - 1] == b'\r' {
+                        nl_pos - 1
+                    } else {
+                        nl_pos
+                    };
+                    out.push(
+                        Cursor::new(c.start() + seg_start, c.start() + seg_end).with_direction(dir),
+                    );
+                    seg_start = nl_pos + 1;
+                }
+                if seg_start < slice.len() {
+                    out.push(Cursor::new(c.start() + seg_start, c.end()).with_direction(dir));
+                }
+            });
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn trim_selection_whitespace(&mut self) {
+        self.line_buffer.map_cursors(|buf, c| {
+            let slice = &buf[c.start()..c.end()];
+            let trimmed_start = slice.trim_start();
+            if trimmed_start.is_empty() {
+                Cursor::point(c.start())
+            } else {
+                let leading = slice.len() - trimmed_start.len();
+                let trimmed = trimmed_start.trim_end();
+                let new_start = c.start() + leading;
+                let new_end = new_start + trimmed.len();
+                Cursor::new(new_start, new_end).with_direction(c.direction())
+            }
+        });
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn rotate_selection_contents(&mut self, direction: Direction) -> EditCommandStatus {
+        if self.line_buffer.cursors().len() <= 1 {
+            return EditCommandStatus::Inapplicable;
+        }
+        let (mut contents, directions): (Vec<String>, Vec<_>) = {
+            let buf = self.line_buffer.get_buffer();
+            self.line_buffer
+                .cursors()
+                .cursors()
+                .iter()
+                .map(|&c| (buf[c.start()..c.end()].to_owned(), c.direction()))
+                .unzip()
+        };
+        match direction {
+            Direction::Forward => contents.rotate_right(1),
+            Direction::Backward => contents.rotate_left(1),
+        }
+        self.line_buffer
+            .edit_cursors_indexed(OverlapPolicy::Reject, |i, _, c| Edit {
+                range: c.to_range(),
+                replacement: Cow::Borrowed(contents[i].as_str()),
+                cursor: PostEditCursor::Select,
+            });
+        let mut idx = 0;
+        self.line_buffer.map_cursors(|_, c| {
+            let directed = directions.get(idx).map_or(c, |&dir| c.with_direction(dir));
+            idx += 1;
+            directed
+        });
+        EditCommandStatus::Applied
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn select_matches(&mut self, pattern: &Pattern) {
+        let Some(compiled) = CompiledPattern::compile(pattern) else {
+            return;
+        };
+        self.line_buffer
+            .flat_map_cursors(PrimaryPolicy::relative(Pick::First), |buf, c, out| {
+                let dir = c.direction();
+                for range in compiled.find_ranges(&buf[c.to_range()]) {
+                    out.push(
+                        Cursor::new(c.start() + range.start, c.start() + range.end)
+                            .with_direction(dir),
+                    );
+                }
+            });
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn split_selections(&mut self, pattern: &Pattern) {
+        let Some(compiled) = CompiledPattern::compile(pattern) else {
+            return;
+        };
+        self.line_buffer
+            .flat_map_cursors(PrimaryPolicy::relative(Pick::First), |buf, c, out| {
+                let dir = c.direction();
+                let matches = compiled.find_ranges(&buf[c.to_range()]);
+                if matches.is_empty() {
+                    out.push(c);
+                    return;
+                }
+                let mut seg_start = 0usize;
+                for m in matches {
+                    out.push(
+                        Cursor::new(c.start() + seg_start, c.start() + m.start).with_direction(dir),
+                    );
+                    seg_start = m.end;
+                }
+                out.push(Cursor::new(c.start() + seg_start, c.end()).with_direction(dir));
+            });
+    }
+
+    #[cfg(feature = "multicursor")]
+    fn filter_selections(&mut self, pattern: &Pattern, keep: bool) {
+        let Some(compiled) = CompiledPattern::compile(pattern) else {
+            return;
+        };
+        self.line_buffer
+            .flat_map_cursors(PrimaryPolicy::relative(Pick::First), |buf, c, out| {
+                if compiled.is_match(&buf[c.to_range()]) == keep {
+                    out.push(c);
+                }
+            });
+    }
+
+    #[cfg(test)]
+    fn operate(&mut self, selection: Cursor, verb: OperatorVerb, granularity: Granularity) {
+        self.operate_cursors(verb, granularity, |_, _| Some(selection));
+    }
+
+    #[cfg(test)]
+    fn cut_range(&mut self, range: Range<usize>) {
+        self.cut_ranges(Granularity::CharWise, |_, _| Some(range.clone()));
+    }
+
+    #[cfg(test)]
+    fn bracket_text_object_range(
+        &self,
+        scope: TextObjectScope,
+        brackets_type: TextObjectBracket,
+        check_next: bool,
+    ) -> Option<Range<usize>> {
+        text_object_range_at(
+            self.get_buffer(),
+            self.line_buffer.cursor().head(),
+            TextObject {
+                scope,
+                object_type: TextObjectType::Brackets(brackets_type),
+                check_next,
+            },
+        )
+    }
+
+    #[cfg(test)]
+    fn quote_text_object_range(
+        &self,
+        scope: TextObjectScope,
+        quote_type: TextObjectQuote,
+        check_next: bool,
+    ) -> Option<Range<usize>> {
+        text_object_range_at(
+            self.get_buffer(),
+            self.line_buffer.cursor().head(),
+            TextObject {
+                scope,
+                object_type: TextObjectType::Quotes(quote_type),
+                check_next,
+            },
+        )
+    }
+}
+
+#[cfg(feature = "multicursor")]
+enum CompiledPattern<'a> {
+    Literal(&'a str),
+    #[cfg(feature = "regex")]
+    Regex(regex::Regex),
+}
+
+#[cfg(feature = "multicursor")]
+impl<'a> CompiledPattern<'a> {
+    fn compile(pattern: &'a Pattern) -> Option<Self> {
+        match pattern {
+            Pattern::Literal(s) => (!s.is_empty()).then_some(Self::Literal(s.as_str())),
+            #[cfg(feature = "regex")]
+            Pattern::Regex(pat) => {
+                if pat.is_empty() {
+                    None
+                } else {
+                    regex::Regex::new(pat).ok().map(Self::Regex)
+                }
+            }
         }
     }
 
-    /// Expand the range to include `open_char` and `close_char`
-    fn expand_range_to_include_pair(&self, range: Range<usize>) -> Option<Range<usize>> {
-        let start = self.line_buffer.grapheme_left_index_from_pos(range.start);
-        let end = self.line_buffer.grapheme_right_index_from_pos(range.end);
+    fn is_match(&self, haystack: &str) -> bool {
+        match self {
+            Self::Literal(needle) => haystack.contains(needle),
+            #[cfg(feature = "regex")]
+            Self::Regex(re) => re.is_match(haystack),
+        }
+    }
 
-        Some(start..end)
+    fn find_ranges(&self, haystack: &str) -> Vec<Range<usize>> {
+        match self {
+            Self::Literal(needle) => haystack
+                .match_indices(needle)
+                .map(|(start, m)| start..start + m.len())
+                .collect(),
+            #[cfg(feature = "regex")]
+            Self::Regex(re) => re.find_iter(haystack).map(|m| m.range()).collect(),
+        }
+    }
+}
+
+/// Pure text object lookup at byte offset `pos` in `buf`.
+fn text_object_range_at(buf: &str, pos: usize, text_object: TextObject) -> Option<Range<usize>> {
+    match text_object.object_type {
+        TextObjectType::Word => Some(word_text_object_range_at(buf, pos, text_object.scope)),
+        TextObjectType::BigWord => Some(big_word_text_object_range_at(buf, pos, text_object.scope)),
+        TextObjectType::Brackets(brackets_type) => {
+            const BRACKET_PAIRS: &[(char, char)] =
+                &[('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
+            let pairs = match brackets_type {
+                TextObjectBracket::Parenthesis => &BRACKET_PAIRS[0..1],
+                TextObjectBracket::SquareBracket => &BRACKET_PAIRS[1..2],
+                TextObjectBracket::CurlyBracket => &BRACKET_PAIRS[2..3],
+                TextObjectBracket::AngleBracket => &BRACKET_PAIRS[3..4],
+                TextObjectBracket::All => BRACKET_PAIRS,
+            };
+            matching_pair_group_text_object_range_at(
+                buf,
+                pos,
+                text_object.scope,
+                pairs,
+                text_object.check_next,
+            )
+        }
+        TextObjectType::Quotes(quote_type) => {
+            const QUOTE_PAIRS: &[(char, char)] = &[('\'', '\''), ('"', '"'), ('`', '`')];
+            let pairs = match quote_type {
+                TextObjectQuote::SingleQuote => &QUOTE_PAIRS[0..1],
+                TextObjectQuote::DoubleQuote => &QUOTE_PAIRS[1..2],
+                TextObjectQuote::Tick => &QUOTE_PAIRS[2..3],
+                TextObjectQuote::All => QUOTE_PAIRS,
+            };
+            matching_pair_group_text_object_range_at(
+                buf,
+                pos,
+                text_object.scope,
+                pairs,
+                text_object.check_next,
+            )
+        }
+        TextObjectType::Pair { left, right } => matching_pair_group_text_object_range_at(
+            buf,
+            pos,
+            text_object.scope,
+            &[(left, right)],
+            text_object.check_next,
+        ),
+    }
+}
+
+fn word_text_object_range_at(buf: &str, pos: usize, scope: TextObjectScope) -> Range<usize> {
+    current_whitespace_range_at(buf, pos).unwrap_or_else(|| {
+        let word_range = word::current_word_range(buf, pos);
+        match scope {
+            TextObjectScope::Inner => word_range,
+            TextObjectScope::Around => expand_range_with_whitespace_at(buf, word_range),
+        }
+    })
+}
+
+fn big_word_text_object_range_at(buf: &str, pos: usize, scope: TextObjectScope) -> Range<usize> {
+    current_whitespace_range_at(buf, pos).unwrap_or_else(|| {
+        let big_word_range = current_big_word_range_at(buf, pos);
+        match scope {
+            TextObjectScope::Inner => big_word_range,
+            TextObjectScope::Around => expand_range_with_whitespace_at(buf, big_word_range),
+        }
+    })
+}
+
+fn matching_pair_group_text_object_range_at(
+    buf: &str,
+    pos: usize,
+    scope: TextObjectScope,
+    matching_pair_group: &[(char, char)],
+    check_next: bool,
+) -> Option<Range<usize>> {
+    range_inside_current_pair_in_group_at(buf, pos, matching_pair_group)
+        .or_else(|| {
+            if check_next {
+                range_inside_next_pair_in_group_at(buf, pos, matching_pair_group)
+            } else {
+                None
+            }
+        })
+        .map(|pair_range| match scope {
+            TextObjectScope::Inner => pair_range,
+            TextObjectScope::Around => {
+                prev_grapheme_boundary(buf, pair_range.start)
+                    ..next_grapheme_boundary(buf, pair_range.end)
+            }
+        })
+}
+
+/// Ensure per-cursor deletion ranges are sorted by `start` before passing them
+/// to `LineBuffer::edit_cursors_indexed(OverlapPolicy::Coalesce, ...)`.
+///
+/// Handles nested text objects where a later cursor resolves to an outer range
+/// that encloses an earlier cursor's inner range (or a `None` cursor's head):
+/// overlapping ranges are unified to their shared hull so `Coalesce` merges
+/// them cleanly into a single deletion.
+fn merge_overlapping_delete_ops(ops: &mut [Option<Range<usize>>], cursors: &[Cursor]) {
+    let mut active: Vec<Range<usize>> = ops
+        .iter()
+        .filter_map(|op| op.as_ref().filter(|r| r.start <= r.end).cloned())
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    active.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(active.len());
+    for r in active {
+        if let Some(last) = merged.last_mut() {
+            if r.start < last.end || (r.start == last.start && r.end == last.end) {
+                last.end = last.end.max(r.end);
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    for (op, cursor) in ops.iter_mut().zip(cursors.iter()) {
+        if let Some(r) = op {
+            if let Some(m) = merged.iter().find(|m| r.start >= m.start && r.end <= m.end) {
+                *r = m.clone();
+            }
+        } else if let Some(m) = merged
+            .iter()
+            .find(|m| cursor.head() >= m.start && cursor.head() < m.end)
+        {
+            *op = Some(m.clone());
+        }
+    }
+}
+
+/// Write per-cursor clipboard entries if at least one entry is non-empty.
+fn write_clipboard_entries(
+    clipboard: &mut dyn Clipboard,
+    entries: Vec<String>,
+    granularity: Granularity,
+) {
+    if entries.iter().any(|s| !s.is_empty()) {
+        clipboard.set_entries(entries, granularity);
+    }
+}
+
+/// Resolve clipboard entries for `cursor_count` cursors:
+/// 1-to-1 when `entries.len() == cursor_count`, otherwise broadcast
+/// `entries.join("\n")` to every cursor.
+fn resolve_clipboard_entries(
+    clipboard: &mut dyn Clipboard,
+    cursor_count: usize,
+) -> (Vec<String>, Granularity) {
+    let (entries, granularity) = clipboard.get_entries();
+    if entries.len() == cursor_count {
+        (entries, granularity)
+    } else {
+        let joined = entries.join("\n");
+        (vec![joined; cursor_count], granularity)
     }
 }
 
@@ -2054,16 +2611,27 @@ impl Editor {
 /// the caret. Linewise content lands above the current line (vi `P`).
 fn insert_clipboard_content_before(line_buffer: &mut LineBuffer, clipboard: &mut dyn Clipboard) {
     line_buffer.delete_selection();
-    match clipboard.get() {
-        (content, Granularity::CharWise) => {
-            line_buffer.insert_str(&content);
+    let cursor_count = line_buffer.cursors().len();
+    let (entries, granularity) = resolve_clipboard_entries(clipboard, cursor_count);
+    match granularity {
+        Granularity::CharWise => {
+            line_buffer.edit_cursors_indexed(OverlapPolicy::Reject, |i, buf, c| {
+                Edit::insert(c.caret(buf), entries[i].as_str())
+            });
         }
-        (mut content, Granularity::LineWise) => {
-            line_buffer.move_to_line_start();
-            if !content.ends_with('\n') {
-                content.push('\n');
-            }
-            line_buffer.insert_str(&content);
+        Granularity::LineWise => {
+            let to_paste: Vec<String> = entries
+                .into_iter()
+                .map(|mut content| {
+                    if !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    content
+                })
+                .collect();
+            line_buffer.edit_cursors_indexed(OverlapPolicy::Coalesce, |i, buf, c| {
+                Edit::insert(line::start_of_line(buf, c.head()), to_paste[i].as_str())
+            });
         }
     }
 }
@@ -2071,46 +2639,68 @@ fn insert_clipboard_content_before(line_buffer: &mut LineBuffer, clipboard: &mut
 /// Replaces the selection, if any, then inserts the clipboard content after
 /// the caret. Linewise content lands below the current line (vi `p`).
 fn insert_clipboard_content_after(line_buffer: &mut LineBuffer, clipboard: &mut dyn Clipboard) {
-    // After replacing a selection the cursor already sits at the deletion
-    // point, so it must NOT skip a grapheme; only the plain no-selection `p`
-    // steps past the grapheme under the cursor before inserting.
-    let had_selection = line_buffer.selection_anchor().is_some();
-    line_buffer.delete_selection();
-    match clipboard.get() {
-        (content, Granularity::CharWise) => {
-            if !had_selection {
-                line_buffer.move_right();
-            }
-            line_buffer.insert_str(&content);
+    let cursor_count = line_buffer.cursors().len();
+    let (entries, granularity) = resolve_clipboard_entries(clipboard, cursor_count);
+    match granularity {
+        Granularity::CharWise => {
+            // After replacing a selection the cursor already sits at the
+            // deletion point, so it must NOT skip a grapheme; only a plain
+            // point cursor steps past the grapheme under the cursor before
+            // inserting.
+            line_buffer.edit_cursors_indexed(OverlapPolicy::Coalesce, |i, buf, c| {
+                if !c.is_empty() {
+                    Edit::replace(c.to_range(), entries[i].as_str(), PostEditCursor::End)
+                } else {
+                    let pos = next_grapheme_boundary(buf, c.head());
+                    Edit::insert(pos, entries[i].as_str())
+                }
+            });
         }
-        (mut content, Granularity::LineWise) => {
-            if !content.ends_with('\n') {
-                content.push('\n');
-            }
-            let ip = line_buffer.insertion_point();
-            match line::start_of_next_line(line_buffer.get_buffer(), ip) {
-                // A line exists below: insert at its start so the pasted lines
-                // land between current and next — i.e. below the current line.
-                Some(next) => {
-                    line_buffer.set_insertion_point(next);
-                    line_buffer.insert_str(&content);
-                }
-                // Last line: no line below, so append after the current line's
-                // terminator. Drop the trailing `\n` so no blank line is added,
-                // otherwise the paste would land *above* (like `P`).
-                None => {
-                    let trimmed = content.strip_suffix('\n').unwrap_or(&content);
-                    if line_buffer.is_empty() {
-                        // No current line to append below — insert as-is so an
-                        // empty buffer (e.g. after `dd` on the only line) does
-                        // not gain a leading blank line.
-                        line_buffer.insert_str(trimmed);
-                    } else {
-                        line_buffer.set_insertion_point(line_buffer.len());
-                        line_buffer.insert_str(&format!("\n{trimmed}"));
-                    }
-                }
-            }
+        Granularity::LineWise => {
+            line_buffer.delete_selection();
+            // Re-resolve if deleting overlapping selections merged cursors.
+            let cursor_count = line_buffer.cursors().len();
+            let entries = if entries.len() == cursor_count {
+                entries
+            } else {
+                vec![entries.join("\n"); cursor_count]
+            };
+            let specs: Vec<(usize, String)> = {
+                let buf = line_buffer.get_buffer();
+                line_buffer
+                    .cursors()
+                    .cursors()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let mut content = entries[i].clone();
+                        if !content.ends_with('\n') {
+                            content.push('\n');
+                        }
+                        let ip = c.caret(buf);
+                        match line::start_of_next_line(buf, ip) {
+                            // A line exists below: insert at its start so the
+                            // pasted lines land between current and next.
+                            Some(next) => (next, content),
+                            // Last line: no line below, so append after the
+                            // current line's terminator. Drop the trailing `\n`
+                            // so no blank line is added.
+                            None => {
+                                let trimmed = content.strip_suffix('\n').unwrap_or(&content);
+                                if buf.is_empty() {
+                                    (0, trimmed.to_owned())
+                                } else {
+                                    (buf.len(), format!("\n{trimmed}"))
+                                }
+                            }
+                        }
+                    })
+                    .collect()
+            };
+            line_buffer.edit_cursors_indexed(OverlapPolicy::Coalesce, |i, _, _| {
+                let (pos, text) = &specs[i];
+                Edit::insert(*pos, text.as_str())
+            });
         }
     }
 }
@@ -6356,5 +6946,832 @@ mod test {
                 select: false,
             },
         );
+    }
+
+    #[cfg(feature = "multicursor")]
+    mod multicursor_tests {
+        use super::*;
+        use crate::core_editor::cursor_set::CursorSet;
+        use crate::prompt::PromptHelixMode;
+        use pretty_assertions::assert_eq;
+
+        fn multi_editor(buf: &str, mode: PromptEditMode, cursors: &[Cursor]) -> Editor {
+            let mut ed = editor_with(buf);
+            ed.set_edit_mode(mode);
+            assert!(!cursors.is_empty());
+            ed.line_buffer.set_cursor(cursors[0]);
+            for &c in &cursors[1..] {
+                ed.line_buffer.cursors_mut().insert_or_merge(c);
+            }
+            ed.commit_cursor();
+            ed.update_undo_state(UndoBehavior::CreateUndoPoint);
+            ed
+        }
+
+        fn cursors_of(ed: &Editor) -> Vec<Cursor> {
+            ed.line_buffer.cursors().cursors().to_vec()
+        }
+
+        #[test]
+        fn commit_cursor_and_clear_selection_across_rest_policies() {
+            // Between (Emacs): point cursors allowed at EOL and buffer end.
+            let mut ed = multi_editor(
+                "ab\ncd",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 2), Cursor::new(3, 5)],
+            );
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(0, 2), Cursor::new(3, 5)]);
+            ed.clear_selection();
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(2), Cursor::point(5)]);
+
+            // OnGrapheme (Vi normal): pulls EOL/buffer-end cursors back onto last grapheme
+            // and merges colliding cursors.
+            let ed = multi_editor(
+                "ab\ncd",
+                PromptEditMode::Vi(PromptViMode::Normal),
+                &[Cursor::point(1), Cursor::point(2), Cursor::point(5)],
+            );
+            // Both 1 and 2 settle to 1 (merging); 5 settles to 4.
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(1), Cursor::point(4)]);
+
+            // Block (Vi visual): widens points to 1 grapheme off terminators.
+            let mut ed = multi_editor(
+                "ab\ncd",
+                PromptEditMode::Vi(PromptViMode::Visual),
+                &[Cursor::point(0), Cursor::point(3)],
+            );
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(0, 1), Cursor::new(3, 4)]);
+            ed.clear_selection();
+            ed.commit_cursor();
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(0, 1), Cursor::new(3, 4)]);
+
+            // BlockOverNewline (Helix normal): allows resting on `\n`.
+            let ed = multi_editor(
+                "ab\ncd",
+                PromptEditMode::Helix(PromptHelixMode::Normal),
+                &[Cursor::point(2), Cursor::point(4)],
+            );
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(2, 3), Cursor::new(4, 5)]);
+        }
+
+        #[test]
+        fn motions_selections_and_secondary_cursor_change_detection() {
+            // Secondary cursor moves while primary is clamped at start -> Applied.
+            let mut ed = multi_editor(
+                "foo bar",
+                PromptEditMode::Emacs,
+                &[Cursor::point(0), Cursor::point(4)],
+            );
+            let status = ed.run_edit_command(&EditCommand::MoveLeft { select: false });
+            assert_eq!(status, EditCommandStatus::Applied);
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(0), Cursor::point(3)]);
+
+            // MoveRightUntil, Select, Extend, SwapCursorAndAnchor, CollapseSelection.
+            let mut ed = multi_editor(
+                "a1x b2x",
+                PromptEditMode::Helix(PromptHelixMode::Normal),
+                &[Cursor::point(0), Cursor::point(4)],
+            );
+            ed.run_edit_command(&EditCommand::MoveRightUntil {
+                c: 'x',
+                select: true,
+            });
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(0, 3), Cursor::new(4, 7)]);
+
+            ed.run_edit_command(&EditCommand::SwapCursorAndAnchor);
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(3, 0), Cursor::new(7, 4)]);
+
+            ed.run_edit_command(&EditCommand::CollapseSelection(Direction::Forward));
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(3, 4), Cursor::new(6, 7)]);
+
+            // SelectLine on two separate lines.
+            let mut ed = multi_editor(
+                "one\ntwo\nthree",
+                PromptEditMode::Helix(PromptHelixMode::Normal),
+                &[Cursor::point(1), Cursor::point(9)],
+            );
+            ed.run_edit_command(&EditCommand::SelectLine);
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(0, 4), Cursor::new(8, 13)]);
+
+            // MoveLineDown / MoveLineUp.
+            let mut ed = multi_editor(
+                "ab\ncd\nef",
+                PromptEditMode::Emacs,
+                &[Cursor::point(1), Cursor::point(4)],
+            );
+            ed.run_edit_command(&EditCommand::MoveLineDown { select: false });
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(4), Cursor::point(7)]);
+            ed.run_edit_command(&EditCommand::MoveLineUp { select: false });
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(1), Cursor::point(4)]);
+        }
+
+        #[test]
+        fn operators_charwise_and_linewise_with_coalescing() {
+            // CharWise Cut of words at two cursors -> populates per-cursor entries.
+            let mut ed = multi_editor(
+                "alpha beta gamma",
+                PromptEditMode::Emacs,
+                &[Cursor::point(0), Cursor::point(11)],
+            );
+            ed.run_edit_command(&EditCommand::CutWordRight);
+            assert_eq!(ed.get_buffer(), " beta ");
+            assert_eq!(
+                ed.cut_buffer.get_entries(),
+                (
+                    vec!["alpha".to_owned(), "gamma".to_owned()],
+                    Granularity::CharWise
+                )
+            );
+
+            // LineWise Cut with two cursors on the SAME line coalesces cleanly.
+            let mut ed = multi_editor(
+                "first line\nsecond line\nthird line",
+                PromptEditMode::Vi(PromptViMode::Normal),
+                &[Cursor::point(1), Cursor::point(6)],
+            );
+            ed.run_edit_command(&EditCommand::Cut {
+                target: MotionTarget::LineEdge(Direction::Forward),
+                granularity: Granularity::LineWise,
+            });
+            assert_eq!(ed.get_buffer(), "second line\nthird line");
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(0)]);
+
+            // LineWise Change on two distinct lines leaves both lines blank.
+            let mut ed = multi_editor(
+                "one\ntwo\nthree",
+                PromptEditMode::Vi(PromptViMode::Normal),
+                &[Cursor::point(0), Cursor::point(8)],
+            );
+            ed.run_edit_command(&EditCommand::Change {
+                target: MotionTarget::LineEdge(Direction::Forward),
+                granularity: Granularity::LineWise,
+            });
+            assert_eq!(ed.get_buffer(), "\ntwo\n");
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(0), Cursor::point(5)]);
+
+            // Erase selection does not clobber clipboard.
+            let mut ed = multi_editor(
+                "foo bar",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 3), Cursor::new(4, 7)],
+            );
+            ed.cut_buffer.set("keep", Granularity::CharWise);
+            ed.run_edit_command(&EditCommand::EraseSelection);
+            assert_eq!(ed.get_buffer(), " ");
+            assert_eq!(ed.cut_buffer.get().0, "keep");
+        }
+
+        #[test]
+        fn per_cursor_clipboard_paste_modes() {
+            // 1. N-to-N 1-to-1 paste.
+            let mut ed = multi_editor(
+                "foo bar",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 3), Cursor::new(4, 7)],
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::CopySelection),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                ed.cut_buffer.get_entries(),
+                (
+                    vec!["foo".to_owned(), "bar".to_owned()],
+                    Granularity::CharWise
+                )
+            );
+            // Move cursors to end of each word and paste 1-to-1.
+            ed.line_buffer.cursors_mut().collapse_to_primary();
+            ed.line_buffer.set_cursor(Cursor::point(3));
+            ed.line_buffer
+                .cursors_mut()
+                .insert_or_merge(Cursor::point(7));
+            ed.run_edit_command(&EditCommand::PasteCutBufferBefore);
+            assert_eq!(ed.get_buffer(), "foofoo barbar");
+
+            // 2. N-to-1 joined fallback paste.
+            let mut ed = multi_editor("[]", PromptEditMode::Emacs, &[Cursor::point(1)]);
+            ed.cut_buffer.set_entries(
+                vec!["one".to_owned(), "two".to_owned()],
+                Granularity::CharWise,
+            );
+            ed.run_edit_command(&EditCommand::PasteCutBufferBefore);
+            assert_eq!(ed.get_buffer(), "[one\ntwo]");
+
+            // 3. 1-to-N broadcast paste.
+            let mut ed = multi_editor(
+                "() ()",
+                PromptEditMode::Emacs,
+                &[Cursor::point(1), Cursor::point(4)],
+            );
+            ed.cut_buffer.set("X", Granularity::CharWise);
+            ed.run_edit_command(&EditCommand::PasteCutBufferBefore);
+            assert_eq!(ed.get_buffer(), "(X) (X)");
+
+            // 4. Linewise paste above (before) and below (after) at two cursors.
+            let mut ed = multi_editor(
+                "a\nb",
+                PromptEditMode::Vi(PromptViMode::Normal),
+                &[Cursor::point(0), Cursor::point(2)],
+            );
+            ed.cut_buffer.set_entries(
+                vec!["X\n".to_owned(), "Y\n".to_owned()],
+                Granularity::LineWise,
+            );
+            ed.run_edit_command(&EditCommand::PasteCutBufferBefore);
+            assert_eq!(ed.get_buffer(), "X\na\nY\nb");
+
+            let mut ed = multi_editor(
+                "a\nb",
+                PromptEditMode::Vi(PromptViMode::Normal),
+                &[Cursor::point(0), Cursor::point(2)],
+            );
+            ed.cut_buffer.set_entries(
+                vec!["X\n".to_owned(), "Y\n".to_owned()],
+                Granularity::LineWise,
+            );
+            ed.run_edit_command(&EditCommand::PasteCutBufferAfter);
+            assert_eq!(ed.get_buffer(), "a\nX\nb\nY");
+
+            // 5. PasteAtSelectionEdge with 1-to-1 entries selects each pasted span.
+            let mut ed = multi_editor(
+                "ab cd",
+                PromptEditMode::Helix(PromptHelixMode::Normal),
+                &[Cursor::new(0, 2), Cursor::new(3, 5)],
+            );
+            ed.cut_buffer
+                .set_entries(vec!["1".to_owned(), "2".to_owned()], Granularity::CharWise);
+            ed.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 2,
+            });
+            assert_eq!(ed.get_buffer(), "ab11 cd22");
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(2, 4), Cursor::new(7, 9)]);
+        }
+
+        #[test]
+        fn direct_edits_across_all_cursors() {
+            // Mixed point + selection backspace.
+            let mut ed = multi_editor(
+                "abcd efgh",
+                PromptEditMode::Emacs,
+                &[Cursor::point(2), Cursor::new(5, 8)],
+            );
+            ed.run_edit_command(&EditCommand::Backspace);
+            assert_eq!(ed.get_buffer(), "acd h");
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(1), Cursor::point(4)]);
+
+            // ReplaceChar across two cursors (one selection, one point).
+            let mut ed = multi_editor(
+                "abc def",
+                PromptEditMode::Vi(PromptViMode::Normal),
+                &[Cursor::new(0, 2), Cursor::point(4)],
+            );
+            ed.run_edit_command(&EditCommand::ReplaceChar('z'));
+            assert_eq!(ed.get_buffer(), "zzc zef");
+
+            // UppercaseSelection preserving direction.
+            let mut ed = multi_editor(
+                "foo bar",
+                PromptEditMode::Helix(PromptHelixMode::Normal),
+                &[Cursor::new(0, 3), Cursor::new(7, 4)],
+            );
+            ed.run_edit_command(&EditCommand::UppercaseSelection);
+            assert_eq!(ed.get_buffer(), "FOO BAR");
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(0, 3), Cursor::new(7, 4)]);
+
+            // InsertNewlineBelow on two lines.
+            let mut ed = multi_editor(
+                "aa\nbb",
+                PromptEditMode::Emacs,
+                &[Cursor::point(1), Cursor::point(4)],
+            );
+            ed.run_edit_command(&EditCommand::InsertNewlineBelow);
+            assert_eq!(ed.get_buffer(), "aa\n\nbb\n");
+        }
+
+        #[test]
+        fn text_objects_and_surround_across_all_cursors() {
+            // SelectTextObject inner parens on two separate pairs.
+            let mut ed = multi_editor(
+                "(foo) (bar)",
+                PromptEditMode::Helix(PromptHelixMode::Normal),
+                &[Cursor::point(2), Cursor::point(8)],
+            );
+            ed.run_edit_command(&EditCommand::SelectTextObject(TextObject {
+                scope: TextObjectScope::Inner,
+                object_type: TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+                check_next: false,
+            }));
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(1, 4), Cursor::new(7, 10)]);
+
+            // AddTextObject wraps both selections and preserves spans.
+            ed.run_edit_command(&EditCommand::AddTextObject {
+                text_object: TextObjectType::Quotes(TextObjectQuote::DoubleQuote),
+            });
+            assert_eq!(ed.get_buffer(), "(\"foo\") (\"bar\")");
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(2, 5), Cursor::new(10, 13)]
+            );
+
+            // ReplaceTextObject replaces quotes with brackets on both pairs.
+            ed.run_edit_command(&EditCommand::ReplaceTextObject {
+                old: TextObjectType::Quotes(TextObjectQuote::DoubleQuote),
+                new: TextObjectType::Brackets(TextObjectBracket::SquareBracket),
+            });
+            assert_eq!(ed.get_buffer(), "([foo]) ([bar])");
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(2, 5), Cursor::new(10, 13)]
+            );
+
+            // RemoveTextObject removes brackets on both pairs.
+            ed.run_edit_command(&EditCommand::RemoveTextObject {
+                text_object: TextObjectType::Brackets(TextObjectBracket::SquareBracket),
+            });
+            assert_eq!(ed.get_buffer(), "(foo) (bar)");
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(1, 4), Cursor::new(7, 10)]);
+
+            // CutTextObject on nested pairs (cursor 0 in inner, cursor 1 in outer) coalesces safely.
+            let mut ed = multi_editor(
+                "(a (b) c)",
+                PromptEditMode::Emacs,
+                &[Cursor::point(4), Cursor::point(7)],
+            );
+            ed.run_edit_command(&EditCommand::CutTextObject {
+                text_object: TextObject {
+                    scope: TextObjectScope::Inner,
+                    object_type: TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+                    check_next: false,
+                },
+            });
+            assert_eq!(ed.get_buffer(), "()");
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(1)]);
+        }
+
+        #[test]
+        fn undo_redo_restores_all_cursors() {
+            let mut ed = multi_editor(
+                "foo bar",
+                PromptEditMode::Emacs,
+                &[Cursor::point(0), Cursor::point(4)],
+            );
+            ed.run_edit_command(&EditCommand::InsertString("!".into()));
+            assert_eq!(ed.get_buffer(), "!foo !bar");
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(1), Cursor::point(6)]);
+
+            ed.run_edit_command(&EditCommand::Undo);
+            assert_eq!(ed.get_buffer(), "foo bar");
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(0), Cursor::point(4)]);
+
+            ed.run_edit_command(&EditCommand::Redo);
+            assert_eq!(ed.get_buffer(), "!foo !bar");
+            assert_eq!(cursors_of(&ed), vec![Cursor::point(1), Cursor::point(6)]);
+        }
+
+        #[test]
+        fn copy_cursor_to_line_forward_backward_and_inapplicable() {
+            let mut ed = multi_editor("foo\nbar\nbaz", PromptEditMode::Emacs, &[Cursor::new(0, 3)]);
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::CopyCursorToLine(Direction::Backward)),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(0, 3), Cursor::new(4, 7)]);
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 1);
+
+            // Second copy duplicates onto line 3 and advances primary.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(0, 3), Cursor::new(4, 7), Cursor::new(8, 11)]
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 2);
+
+            // Already covering all lines -> Inapplicable.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward)),
+                EditCommandStatus::Inapplicable
+            );
+        }
+
+        #[test]
+        fn keep_remove_and_rotate_primary_cursor() {
+            let mut ed = multi_editor(
+                "aa bb cc",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 2), Cursor::new(3, 5), Cursor::new(6, 8)],
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 0);
+
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 1);
+
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Backward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 0);
+
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Backward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 2);
+
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RemovePrimaryCursor),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(0, 2), Cursor::new(3, 5)]);
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 1);
+
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::KeepPrimaryCursor),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(3, 5)]);
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 0);
+
+            // Single cursor: all three are Inapplicable.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::KeepPrimaryCursor),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RemovePrimaryCursor),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward)),
+                EditCommandStatus::Inapplicable
+            );
+        }
+
+        #[test]
+        fn split_selection_on_newlines_lf_crlf_and_trailing_newline() {
+            // LF with trailing newline omitted (Helix Alt-s) + backward direction preserved.
+            let mut ed = multi_editor("foo\nbar\n", PromptEditMode::Emacs, &[Cursor::new(8, 0)]);
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SplitSelectionOnNewlines),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(cursors_of(&ed), vec![Cursor::new(3, 0), Cursor::new(7, 4)]);
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 0);
+
+            // Single-line selection -> Inapplicable.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SplitSelectionOnNewlines),
+                EditCommandStatus::Inapplicable
+            );
+
+            // CRLF with empty middle line.
+            let mut ed_crlf =
+                multi_editor("aa\r\n\r\nbb", PromptEditMode::Emacs, &[Cursor::new(0, 8)]);
+            assert_eq!(
+                ed_crlf.run_edit_command(&EditCommand::SplitSelectionOnNewlines),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed_crlf),
+                vec![Cursor::new(0, 2), Cursor::point(4), Cursor::new(6, 8)]
+            );
+        }
+
+        #[test]
+        fn trim_selection_whitespace_handles_mixed_and_all_whitespace() {
+            let mut ed = multi_editor(
+                "  foo  \t   \t bar ",
+                PromptEditMode::Emacs,
+                &[Cursor::new(7, 0), Cursor::new(8, 12), Cursor::new(13, 17)],
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::TrimSelectionWhitespace),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(5, 2), Cursor::point(8), Cursor::new(13, 16)]
+            );
+
+            // Already trimmed -> Inapplicable.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::TrimSelectionWhitespace),
+                EditCommandStatus::Inapplicable
+            );
+        }
+
+        #[test]
+        fn rotate_selection_contents_preserves_selections_directions_and_undo() {
+            // Single cursor -> Inapplicable (and does not push undo point).
+            let mut single = multi_editor("alpha", PromptEditMode::Emacs, &[Cursor::new(0, 5)]);
+            assert_eq!(
+                single.run_edit_command(&EditCommand::RotateSelectionContents(Direction::Forward)),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(single.get_buffer(), "alpha");
+
+            // 3 cursors with mixed directions (backward primary).
+            let mut ed = multi_editor(
+                "one two three",
+                PromptEditMode::Emacs,
+                &[Cursor::new(3, 0), Cursor::new(4, 7), Cursor::new(8, 13)],
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotateSelectionContents(Direction::Forward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(ed.get_buffer(), "three one two");
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(5, 0), Cursor::new(6, 9), Cursor::new(10, 13)]
+            );
+
+            // Rotate backward restores original text.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::RotateSelectionContents(Direction::Backward)),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(ed.get_buffer(), "one two three");
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(3, 0), Cursor::new(4, 7), Cursor::new(8, 13)]
+            );
+
+            // Undo/Redo round-trip restores both buffer and all cursors
+            // (Undo/Redo clears selections to each cursor's head).
+            ed.run_edit_command(&EditCommand::Undo);
+            assert_eq!(ed.get_buffer(), "three one two");
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::point(0), Cursor::point(9), Cursor::point(13)]
+            );
+            ed.run_edit_command(&EditCommand::Redo);
+            assert_eq!(ed.get_buffer(), "one two three");
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::point(0), Cursor::point(7), Cursor::point(13)]
+            );
+        }
+
+        #[test]
+        fn pattern_commands_literal_select_split_and_filter() {
+            // SelectMatches: finds all occurrences inside each selection.
+            let mut ed = multi_editor(
+                "foo bar foo baz foo",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 19)],
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Literal(String::new()))),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Literal("zzz".into()))),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Literal("foo".into()))),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(0, 3), Cursor::new(8, 11), Cursor::new(16, 19)]
+            );
+            assert_eq!(ed.line_buffer.cursors().primary_index(), 0);
+
+            // SplitSelections: splits on delimiter, leaves non-matching cursor intact.
+            let mut ed_split = multi_editor(
+                "a,b,c xyz",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 5), Cursor::new(6, 9)],
+            );
+            assert_eq!(
+                ed_split
+                    .run_edit_command(&EditCommand::SplitSelections(Pattern::Literal(",".into()))),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed_split),
+                vec![
+                    Cursor::new(0, 1),
+                    Cursor::new(2, 3),
+                    Cursor::new(4, 5),
+                    Cursor::new(6, 9),
+                ]
+            );
+            assert_eq!(ed_split.line_buffer.cursors().primary_index(), 0);
+
+            // FilterSelections: keep matching, drop matching, and all-filtered-out safety.
+            let mut ed_filter = multi_editor(
+                "foo bar baz foo2",
+                PromptEditMode::Emacs,
+                &[
+                    Cursor::new(0, 3),
+                    Cursor::new(4, 7),
+                    Cursor::new(8, 11),
+                    Cursor::new(12, 16),
+                ],
+            );
+            // Move primary to "bar" (index 1) so dropping it tests promotion to index 0.
+            ed_filter.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward));
+            assert_eq!(ed_filter.line_buffer.cursors().primary_index(), 1);
+
+            // Keeping none is Inapplicable and preserves all cursors.
+            assert_eq!(
+                ed_filter.run_edit_command(&EditCommand::FilterSelections {
+                    pattern: Pattern::Literal("nope".into()),
+                    keep: true,
+                }),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(cursors_of(&ed_filter).len(), 4);
+
+            // Keep selections containing "foo".
+            assert_eq!(
+                ed_filter.run_edit_command(&EditCommand::FilterSelections {
+                    pattern: Pattern::Literal("foo".into()),
+                    keep: true,
+                }),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed_filter),
+                vec![Cursor::new(0, 3), Cursor::new(12, 16)]
+            );
+            assert_eq!(ed_filter.line_buffer.cursors().primary_index(), 0);
+
+            // Drop selections containing "2".
+            assert_eq!(
+                ed_filter.run_edit_command(&EditCommand::FilterSelections {
+                    pattern: Pattern::Literal("2".into()),
+                    keep: false,
+                }),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(cursors_of(&ed_filter), vec![Cursor::new(0, 3)]);
+        }
+
+        #[cfg(feature = "regex")]
+        #[test]
+        fn pattern_commands_regex_select_split_filter_and_invalid() {
+            let mut ed = multi_editor(
+                "item1 item22 word333",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 20)],
+            );
+            // Invalid and empty regexes are Inapplicable.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Regex(
+                    "[unclosed".into()
+                ))),
+                EditCommandStatus::Inapplicable
+            );
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Regex(String::new()))),
+                EditCommandStatus::Inapplicable
+            );
+
+            // Select all digit runs.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::SelectMatches(Pattern::Regex(r"\d+".into()))),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(4, 5), Cursor::new(10, 12), Cursor::new(17, 20)]
+            );
+
+            // FilterSelections with regex: drop single-digit matches.
+            assert_eq!(
+                ed.run_edit_command(&EditCommand::FilterSelections {
+                    pattern: Pattern::Regex(r"^\d$".into()),
+                    keep: false,
+                }),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed),
+                vec![Cursor::new(10, 12), Cursor::new(17, 20)]
+            );
+
+            // SplitSelections with regex whitespace.
+            let mut ed_split = multi_editor(
+                "alpha   beta\tgamma",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 18)],
+            );
+            assert_eq!(
+                ed_split
+                    .run_edit_command(&EditCommand::SplitSelections(Pattern::Regex(r"\s+".into()))),
+                EditCommandStatus::Applied
+            );
+            assert_eq!(
+                cursors_of(&ed_split),
+                vec![Cursor::new(0, 5), Cursor::new(8, 12), Cursor::new(13, 18)]
+            );
+        }
+
+        #[test]
+        fn cursor_only_multicursor_commands_do_not_create_undo_points() {
+            let mut ed = multi_editor("foo\nbar", PromptEditMode::Emacs, &[Cursor::new(0, 3)]);
+            ed.run_edit_command(&EditCommand::InsertString("!".into()));
+            assert_eq!(ed.get_buffer(), "!\nbar");
+
+            // Run cursor-only commands; none should add an undo point.
+            ed.run_edit_command(&EditCommand::CopyCursorToLine(Direction::Forward));
+            ed.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Backward));
+            ed.run_edit_command(&EditCommand::KeepPrimaryCursor);
+
+            // A single Undo should immediately revert the InsertString edit.
+            ed.run_edit_command(&EditCommand::Undo);
+            assert_eq!(ed.get_buffer(), "foo\nbar");
+        }
+
+        #[test]
+        fn secondary_cursor_spans_point_selection_eol_eof_and_graphemes() {
+            // Buffer: "éa\nb" (bytes: 'é'=0..2, 'a'=2..3, '\n'=3..4, 'b'=4..5)
+            // Primary at 0..0, secondary 1 at EOL (3..3), secondary 2 at EOF (5..5).
+            let mut ed = multi_editor(
+                "éa\nb",
+                PromptEditMode::Emacs,
+                &[Cursor::point(0), Cursor::point(3), Cursor::point(5)],
+            );
+            assert!(ed.has_multiple_cursors());
+            assert_eq!(
+                ed.secondary_cursor_spans(),
+                vec![
+                    CursorRenderSpan {
+                        selection: 3..3,
+                        head_cell: 3..4, // '\n'
+                    },
+                    CursorRenderSpan {
+                        selection: 5..5,
+                        head_cell: 5..5,
+                    },
+                ]
+            );
+
+            // Multi-byte grapheme point cursor: primary at 5, secondary at 0 ('é' = 0..2).
+            let mut ed_mb = multi_editor(
+                "éa\nb",
+                PromptEditMode::Emacs,
+                &[Cursor::point(0), Cursor::point(5)],
+            );
+            ed_mb.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward));
+            assert_eq!(
+                ed_mb.secondary_cursor_spans(),
+                vec![CursorRenderSpan {
+                    selection: 0..0,
+                    head_cell: 0..2,
+                }]
+            );
+
+            // Bar vs. Block caret geometry on forward selection [0..3] ("éa"):
+            // - Under Emacs (Bar): head is 3 (the '\n' right after the selection).
+            // - Under Vi(Normal) (Block): caret is 2 ('a', the last grapheme inside [0..3]).
+            let mut ed_bar = multi_editor(
+                "éa\nb",
+                PromptEditMode::Emacs,
+                &[Cursor::new(0, 3), Cursor::point(4)],
+            );
+            ed_bar.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward));
+            assert_eq!(
+                ed_bar.secondary_cursor_spans(),
+                vec![CursorRenderSpan {
+                    selection: 0..3,
+                    head_cell: 3..4,
+                }]
+            );
+
+            let mut ed_block = multi_editor(
+                "éa\nb",
+                PromptEditMode::Vi(crate::PromptViMode::Normal),
+                &[Cursor::new(0, 3), Cursor::new(4, 5)],
+            );
+            ed_block.run_edit_command(&EditCommand::RotatePrimaryCursor(Direction::Forward));
+            assert_eq!(
+                ed_block.secondary_cursor_spans(),
+                vec![CursorRenderSpan {
+                    selection: 0..3,
+                    head_cell: 2..3,
+                }]
+            );
+
+            // Collapse back to primary.
+            ed.collapse_to_primary_cursor();
+            assert!(!ed.has_multiple_cursors());
+            assert!(ed.secondary_cursor_spans().is_empty());
+        }
     }
 }
